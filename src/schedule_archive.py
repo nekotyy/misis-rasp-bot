@@ -59,8 +59,9 @@ async def archive_accepted_snapshot(
     observed_iso = observed.astimezone(UTC).isoformat(timespec="microseconds")
     observed_date = observed.astimezone(zone).date()
     recorded = datetime.now(UTC).isoformat(timespec="microseconds")
+    college_teacher = source_type == "teacher" and origin == "derived" and university_kind(source_url) != "teacher"
     cancelled = []
-    if source_type == "teacher" and origin == "derived" and university_kind(source_url) != "teacher" and dates is None:
+    if college_teacher and dates is None:
         cancelled = await _cancelled_teacher_days(
             db, source_key, observed_date.isoformat(), observed_iso, {day.date_iso for day in snapshot.days},
         )
@@ -82,6 +83,8 @@ async def archive_accepted_snapshot(
             continue
         content = json.dumps(day.to_dict(), ensure_ascii=False, sort_keys=True)
         variant = day.week_variant or 0
+        # Группы переключают день не одновременно, поэтому ночной пересчёт может потерять часть вчерашних пар.
+        can_replace_day = not college_teacher or day_date >= observed_date
         await db.execute(
             """INSERT INTO schedule_day_archive
                (source_key, source_type, date_iso, week_variant, content_json, completeness,
@@ -92,9 +95,10 @@ async def archive_accepted_snapshot(
                    completeness=excluded.completeness, origin=excluded.origin,
                    observed_at=excluded.observed_at, recorded_at=excluded.recorded_at,
                    snapshot_id=excluded.snapshot_id
-               WHERE excluded.observed_at > schedule_day_archive.observed_at""",
+               WHERE excluded.observed_at > schedule_day_archive.observed_at AND ?""",
             (source_key, source_type, day.date_iso, variant, content,
-             "complete" if day.date_iso in cancelled_dates else "unknown", origin, observed_iso, recorded, snapshot_id),
+             "complete" if day.date_iso in cancelled_dates else "unknown", origin, observed_iso, recorded, snapshot_id,
+             can_replace_day),
         )
         # Пустая запись неизвестной полноты не является надёжной опорой.
         if not day.lessons or day_date < observed_date:
@@ -191,6 +195,22 @@ class ScheduleDayArchive:
             item["content"] = json.loads(item.pop("content_json"))
             result.append(item)
         return result
+
+    async def get_college_group_days(self, start: date, end: date) -> list[tuple[str, str, str]]:
+        async with aiosqlite.connect(self.path, timeout=30) as db:
+            cursor = await db.execute(
+                """SELECT COALESCE(NULLIF(s.group_name, ''), NULLIF(s.source_title, ''), g.group_name),
+                          a.completeness, a.content_json
+                   FROM schedule_day_archive a
+                   LEFT JOIN schedule_snapshots s ON s.id = a.snapshot_id
+                   LEFT JOIN groups g ON g.schedule_id = CAST(substr(a.source_key, 7) AS INTEGER)
+                       AND a.source_key LIKE 'group:%'
+                   WHERE a.source_type = 'group' AND a.week_variant = 0 AND a.source_key NOT LIKE 'group:-%'
+                     AND a.date_iso BETWEEN ? AND ?
+                   ORDER BY a.observed_at DESC, a.source_key""",
+                (start.isoformat(), end.isoformat()),
+            )
+            return [(group, completeness, raw) for group, completeness, raw in await cursor.fetchall() if group]
 
     async def get_reference(
         self, source_key: str, day: date, *, today: date, week_variant: int | None = None,

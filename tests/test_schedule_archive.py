@@ -132,6 +132,23 @@ class ScheduleDayArchiveTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsNone(await Database(self.path).get_latest_snapshot("current", source_key="group:1"))
 
+    async def test_after_midnight_partial_teacher_snapshot_cannot_replace_yesterday(self):
+        db = Database(self.path)
+        first = Lesson(1, "Физика", "Группа 1", "101")
+        third = Lesson(3, "Химия", "Группа 2", "102")
+        for fetched, lessons in (
+            (datetime(2026, 11, 5, 23), [first, third]),
+            (datetime(2026, 11, 6, 0, 16), [third]),
+        ):
+            snapshot = ScheduleSnapshot("Иванов", fetched, [DaySchedule("5 ноября", "2026-11-05", lessons)])
+            with patch.dict("os.environ", {"APP_TIMEZONE": "Europe/Moscow"}):
+                await db.save_snapshot(
+                    "current", "h", snapshot, None, None, source_type="teacher", source_key="teacher:1",
+                    archive_origin="derived",
+                )
+        entry = await self.archive.get_day("teacher:1", date(2026, 11, 5))
+        self.assertEqual([item["number"] for item in entry["content"]["lessons"]], [1, 3])
+
     async def test_manual_merge_only_archives_explicit_dates(self):
         retained = DaySchedule("6 ноября", "2026-11-06", [Lesson(1, "История", "Петров", "103")])
         snapshot = ScheduleSnapshot("Группа", datetime(2026, 11, 5, 9), [self.day, retained])

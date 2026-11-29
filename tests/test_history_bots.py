@@ -13,7 +13,6 @@ from src.config import Settings
 from src.db import Database
 from src.models import DaySchedule, Lesson
 from src.schedule_archive import ScheduleDayArchive
-from src.schedule_service import ScheduleFormatter
 from src.subscription_utils import make_group_subscription
 from src.telegram_bot import build_dispatcher
 from src.vk_bot import build_vk_bot
@@ -49,7 +48,7 @@ class HistoryBotsTests(unittest.IsolatedAsyncioTestCase):
         self.vk_today.start()
         self.addCleanup(self.vk_today.stop)
 
-    async def test_teacher_history_opens_and_uses_regular_schedule_cards(self) -> None:
+    async def test_teacher_history_opens_and_uses_the_same_week_layout_as_groups(self) -> None:
         title = "Иванов И.И."
         for platform, key in (("telegram", "teacher:5"), ("vk", "teacher-pending:иванов")):
             await self.db.clear_user_subscription(platform, 42)
@@ -83,7 +82,13 @@ class HistoryBotsTests(unittest.IsolatedAsyncioTestCase):
         message.text = "02.11.2026"
         await text_handler(message)
         telegram_text = telegram.send_message.call_args.args[1]
-        self.assertIn(ScheduleFormatter.format_day_card(day, day.date_label), telegram_text)
+        self.assertIn(
+            "<b>Понедельник, 02.11.2026</b>\n"
+            "<b>1.</b> в <b>101</b> по <b>Химия &amp; Биология</b> с <b>ИСП-25-1</b>\n"
+            "<b>1.</b> в <b>102</b> по <b>Физика</b> с <b>ИСП-25-2</b>\n\n"
+            "<b>Вторник, 03.11.2026</b>",
+            telegram_text,
+        )
         self.assertIn("Расписание за этот день не сохранено.", telegram_text)
         self.assertEqual(telegram.send_message.call_args.kwargs["parse_mode"], ParseMode.HTML)
 
@@ -99,7 +104,13 @@ class HistoryBotsTests(unittest.IsolatedAsyncioTestCase):
         sent = [c.args[1]["message"] for c in vk.api.request.call_args_list if c.args[0] == "messages.send"]
         self.assertIn(title, sent[0])
         self.assertNotIn("Введи название группы", sent[0])
-        self.assertIn(ScheduleFormatter.format_day_plain(day), sent[-1])
+        self.assertIn(
+            "Понедельник, 02.11.2026\n"
+            "1. в 101 по Химия & Биология с ИСП-25-1\n"
+            "1. в 102 по Физика с ИСП-25-2\n\n"
+            "Вторник, 03.11.2026",
+            sent[-1],
+        )
         self.assertIn("Расписание за этот день не сохранено.", sent[-1])
         self.catalog.find_group.assert_not_awaited()
 

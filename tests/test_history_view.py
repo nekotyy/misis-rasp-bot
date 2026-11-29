@@ -7,7 +7,7 @@ from pathlib import Path
 
 from src.db import Database
 from src.history_view import history_week, parse_history_date
-from src.models import DaySchedule, Lesson
+from src.models import DaySchedule, Lesson, ScheduleSnapshot
 from src.schedule_archive import ScheduleDayArchive
 
 
@@ -65,6 +65,50 @@ class HistoryViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Пар нет.", text)
         self.assertIn("Расписание за этот день не сохранено.", text)
 
+    async def test_teacher_week_recovers_all_groups_and_ignores_superseded_lessons(self) -> None:
+        db = Database(self.path)
+        first = Lesson(1, "Оптимизация", "Коренев А.М.", "304")
+        third = Lesson(3, "Проектирование", "Коренев А.М.", "304")
+        second = Lesson(2, "Производство", "Коренев А.М.", "304")
+        for group_id, title, days in (
+            (600, "ИСП-25-1", [
+                DaySchedule("26 ноября", "2026-11-26", [Lesson(1, "Иностранный язык", "Травкина Е.А.", "305/2")]),
+                DaySchedule("27 ноября", "2026-11-27", [first, third]),
+            ]),
+            (624, "РУП-26-3", [DaySchedule("27 ноября", "2026-11-27", [second])]),
+        ):
+            await db.save_snapshot(
+                "current", "h", ScheduleSnapshot(title, datetime(2026, 11, 27, 23), days), group_id, title,
+                source_type="group", source_key=f"group:{group_id}", archive_origin="site",
+            )
+        for day in (
+            DaySchedule("26 ноября", "2026-11-26", [Lesson(1, "Старая пара", "ИСП-25-1", "304")]),
+            DaySchedule("27 ноября", "2026-11-27", [
+                Lesson(2, second.subject, "РУП-26-3", "304"),
+                Lesson(4, "Историческая пара", "Группа без архива", "304"),
+            ]),
+        ):
+            await self.archive.save_day(
+                "teacher:967", "teacher", day, observed_at=datetime(2026, 11, 27, 21, 16, tzinfo=UTC),
+                origin="derived", completeness="unknown",
+            )
+
+        for key in ("teacher:967", "teacher-pending:коренев"):
+            with self.subTest(key=key):
+                text, _, _ = await history_week(
+                    self.archive, key, "Коренев А. М.", date(2026, 11, 23), date(2026, 11, 29), html=True,
+                )
+                self.assertNotIn("Старая пара", text)
+                self.assertIn(
+                    "<b>Пятница, 27.11.2026</b>\n"
+                    "<b>1.</b> в <b>304</b> по <b>Оптимизация</b> с <b>ИСП-25-1</b>\n"
+                    "<b>2.</b> в <b>304</b> по <b>Производство</b> с <b>РУП-26-3</b>\n"
+                    "<b>3.</b> в <b>304</b> по <b>Проектирование</b> с <b>ИСП-25-1</b>",
+                    text,
+                )
+                self.assertEqual("Историческая пара" in text, key == "teacher:967")
+                self.assertEqual(text.count("Производство"), 1)
+
     async def test_teacher_history_keeps_week_variant_and_unknown_empty_status(self) -> None:
         day = DaySchedule("2026-11-02", "2026-11-02", [], week_variant=2, current_week_variant=1)
         await self.archive.save_day(
@@ -74,8 +118,7 @@ class HistoryViewTests(unittest.IsolatedAsyncioTestCase):
         text, _, _ = await history_week(
             self.archive, "teacher:-5", "Преподаватель", date(2026, 11, 2), date(2026, 11, 15), html=True,
         )
-        self.assertIn("Учимся по: <b>Числитель</b>\nВыбрано: <b>Знаменатель</b>", text)
-        self.assertIn("Расписание на 2 ноября 2026 года\n\nПары не сохранены.", text)
+        self.assertIn("<b>Понедельник, 02.11.2026</b>\n<b>Знаменатель:</b>\nПары не сохранены.", text)
 
     async def test_html_formatting_escapes_and_formats_like_bot_cards(self) -> None:
         day = DaySchedule("Пн", "2026-11-02", [Lesson(1, "Химия & Биология", "Иванов <ст.>", "101/A")])
