@@ -146,8 +146,24 @@ root entrypoint `/usr/local/sbin/misis-deploy-request`, который повт�
 backup API с учётом WAL и `quick_check`; вместе с конфигурацией, VK cursor, файлами
 outbox и остальным runtime создаётся архив в
 `/var/backups/misis-rasp-bot/<дата>-<SHA>/`. Старые `runtime/backups/` не вкладываются
-в новые архивы. Исходные данные, старые образы и резервные копии автоматически не
-удаляются; при свободном месте менее 4 GiB новый деплой отклоняется до остановки бота.
+в новые архивы. При свободном месте менее 4 GiB новый деплой отклоняется до остановки бота.
+
+Для ограничения роста диска установите почасовой таймер обслуживания. Он сохраняет
+три последние полные копии деплоя и очищает копии вложений завершённых доставок
+и невостребованные файлы outbox старше 48 часов. Записи доставок в SQLite продолжают
+храниться три календарных месяца. Обслуживание использует общую блокировку с деплоем
+и сохраняет файлы активных и недавних заданий, ручные копии, образы и тома Docker.
+
+```bash
+install -m 0755 scripts/maintain_production_disk.py /usr/local/sbin/misis-disk-maintenance
+install -m 0644 deploy/systemd/misis-disk-maintenance.{service,timer} /etc/systemd/system/
+/usr/local/sbin/misis-disk-maintenance
+systemctl daemon-reload
+systemctl enable --now misis-disk-maintenance.timer
+systemctl start misis-disk-maintenance.service
+```
+
+Запуск скрипта без `--apply` показывает объём очистки без удаления.
 
 Миграция `20261105_0004` добавляет таблицы будущего дневного архива миниаппа;
 согласованная копия SQLite включает их автоматически. Фоновое восстановление

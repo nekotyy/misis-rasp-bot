@@ -145,13 +145,11 @@ class ScheduleFormatter:
         return "\n".join(lines)
 
     @staticmethod
-    def format_day_card(
-        day: DaySchedule, title: str, *, subgroup: int | None = None, empty_text: str = "Пар нет.",
-    ) -> str:
+    def format_day_card(day: DaySchedule, title: str, *, subgroup: int | None = None) -> str:
         day = filter_day(day, subgroup)
         human_label = escape(format_human_date(day.date_label or day.date_iso))
         if not day.lessons:
-            return university_week_header(day, html=True, subgroup=subgroup) + f"Расписание на {human_label}\n\n{escape(empty_text)}"
+            return university_week_header(day, html=True, subgroup=subgroup) + f"Расписание на {human_label}\n\nПар нет."
 
         lines = [f"Расписание на {human_label}", ""]
         for lesson in sorted(day.lessons, key=lambda item: item.number):
@@ -162,11 +160,11 @@ class ScheduleFormatter:
         return university_week_header(day, html=True, subgroup=subgroup) + "\n".join(lines)
 
     @staticmethod
-    def format_day_plain(day: DaySchedule, *, subgroup: int | None = None, empty_text: str = "Пар нет.") -> str:
+    def format_day_plain(day: DaySchedule, *, subgroup: int | None = None) -> str:
         day = filter_day(day, subgroup)
         human_label = format_human_date(day.date_label or day.date_iso)
         if not day.lessons:
-            return university_week_header(day, subgroup=subgroup) + f"Расписание на {human_label}\n\n{empty_text}"
+            return university_week_header(day, subgroup=subgroup) + f"Расписание на {human_label}\n\nПар нет."
         lines = [f"Расписание на {human_label}", ""]
         for lesson in sorted(day.lessons, key=lambda item: item.number):
             lines.append(f"{lesson.number}. в {lesson.classroom} по {lesson.subject} у {lesson.teacher}")

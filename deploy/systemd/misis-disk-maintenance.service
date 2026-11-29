@@ -1,0 +1,7 @@
+[Unit]
+Description=MISIS deployment backups and completed attachment cleanup
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/sbin/misis-disk-maintenance --apply
