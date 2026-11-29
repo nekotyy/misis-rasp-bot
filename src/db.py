@@ -1411,7 +1411,7 @@ class Database:
                 await archive_accepted_snapshot(
                     db, snapshot, source_key=source_key, source_type=source_type,
                     origin=archive_origin, timezone=os.getenv("APP_TIMEZONE", "Europe/Moscow"),
-                    snapshot_id=cursor.lastrowid, dates=archive_dates,
+                    snapshot_id=cursor.lastrowid, dates=archive_dates, source_url=source_url or "",
                 )
             if archive_projected or archive_origin:
                 await db.execute(

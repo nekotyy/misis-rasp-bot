@@ -11,11 +11,43 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from src.models import DaySchedule, ScheduleSnapshot
+from src.schedule_sources import university_kind
+
+
+async def _cancelled_teacher_days(
+    db: aiosqlite.Connection, source_key: str, observed_date: str, observed_at: str, present_dates: set[str],
+) -> list[DaySchedule]:
+    """Убирает устаревшие пары, когда расписание всех прежних групп за дату обновилось."""
+    cursor = await db.execute(
+        """SELECT date_iso, content_json, observed_at FROM schedule_day_archive
+           WHERE source_key = ? AND date_iso >= ? AND week_variant = 0 AND observed_at < ?""",
+        (source_key, observed_date, observed_at),
+    )
+    cancelled = []
+    for day_iso, content, previous_observed_at in await cursor.fetchall():
+        if day_iso in present_dates:
+            continue
+        day = DaySchedule.from_dict(json.loads(content))
+        groups = {lesson.teacher for lesson in day.lessons}
+        if not groups or "" in groups:
+            continue
+        cursor = await db.execute(
+            """SELECT s.group_name FROM schedule_day_archive a
+               JOIN schedule_snapshots s ON s.id = a.snapshot_id
+               WHERE a.source_type = 'group' AND a.date_iso = ? AND a.week_variant = 0
+                 AND a.observed_at > ? AND a.observed_at <= ?
+                 AND (a.completeness = 'complete' OR json_array_length(a.content_json, '$.lessons') > 0)""",
+            (day_iso, previous_observed_at, observed_at),
+        )
+        if groups.issubset({row[0] for row in await cursor.fetchall()}):
+            day.lessons.clear()
+            cancelled.append(day)
+    return cancelled
 
 
 async def archive_accepted_snapshot(
     db: aiosqlite.Connection, snapshot: ScheduleSnapshot, *, source_key: str, source_type: str,
-    origin: str, timezone: str, snapshot_id: int, dates: set[str] | None = None,
+    origin: str, timezone: str, snapshot_id: int, dates: set[str] | None = None, source_url: str = "",
 ) -> None:
     """Обновляет проекцию в транзакции сохранения уже принятого снимка."""
     if not source_key or not source_type:
@@ -27,8 +59,15 @@ async def archive_accepted_snapshot(
     observed_iso = observed.astimezone(UTC).isoformat(timespec="microseconds")
     observed_date = observed.astimezone(zone).date()
     recorded = datetime.now(UTC).isoformat(timespec="microseconds")
-    keys = [(day.date_iso, day.week_variant or 0) for day in snapshot.days]
-    for day in snapshot.days:
+    cancelled = []
+    if source_type == "teacher" and origin == "derived" and university_kind(source_url) != "teacher" and dates is None:
+        cancelled = await _cancelled_teacher_days(
+            db, source_key, observed_date.isoformat(), observed_iso, {day.date_iso for day in snapshot.days},
+        )
+    cancelled_dates = {day.date_iso for day in cancelled}
+    days = [*snapshot.days, *cancelled]
+    keys = [(day.date_iso, day.week_variant or 0) for day in days]
+    for day in days:
         if dates is not None and day.date_iso not in dates:
             continue
         try:
@@ -47,14 +86,15 @@ async def archive_accepted_snapshot(
             """INSERT INTO schedule_day_archive
                (source_key, source_type, date_iso, week_variant, content_json, completeness,
                 origin, observed_at, recorded_at, snapshot_id)
-               VALUES (?, ?, ?, ?, ?, 'unknown', ?, ?, ?, ?)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(source_key, date_iso, week_variant) DO UPDATE SET
                    source_type=excluded.source_type, content_json=excluded.content_json,
                    completeness=excluded.completeness, origin=excluded.origin,
                    observed_at=excluded.observed_at, recorded_at=excluded.recorded_at,
                    snapshot_id=excluded.snapshot_id
                WHERE excluded.observed_at > schedule_day_archive.observed_at""",
-            (source_key, source_type, day.date_iso, variant, content, origin, observed_iso, recorded, snapshot_id),
+            (source_key, source_type, day.date_iso, variant, content,
+             "complete" if day.date_iso in cancelled_dates else "unknown", origin, observed_iso, recorded, snapshot_id),
         )
         # Пустая запись неизвестной полноты не является надёжной опорой.
         if not day.lessons or day_date < observed_date:

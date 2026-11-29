@@ -3107,8 +3107,9 @@ def build_vk_bot(
 
         if text == "История расписания":
             history_sessions.pop(peer_id, None)
-            if user and user.subscription_type == "group" and user.subscription_key:
-                history_sessions[peer_id] = {"key": user.subscription_key, "title": user.subscription_title or user.group_name or "Группа",
+            if user and user.subscription_type in {"group", "teacher"} and user.subscription_key:
+                title = user.subscription_title or user.group_name or ("Преподаватель" if user.subscription_type == "teacher" else "Группа")
+                history_sessions[peer_id] = {"key": user.subscription_key, "title": title,
                                              "monday": week_start(today_in_timezone(settings.app_timezone))}
             await show_history(peer_id)
             return

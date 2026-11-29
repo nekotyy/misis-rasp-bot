@@ -65,6 +65,18 @@ class HistoryViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Пар нет.", text)
         self.assertIn("Расписание за этот день не сохранено.", text)
 
+    async def test_teacher_history_keeps_week_variant_and_unknown_empty_status(self) -> None:
+        day = DaySchedule("2026-11-02", "2026-11-02", [], week_variant=2, current_week_variant=1)
+        await self.archive.save_day(
+            "teacher:-5", "teacher", day, observed_at=datetime(2026, 11, 2, tzinfo=UTC),
+            origin="derived", completeness="unknown",
+        )
+        text, _, _ = await history_week(
+            self.archive, "teacher:-5", "Преподаватель", date(2026, 11, 2), date(2026, 11, 15), html=True,
+        )
+        self.assertIn("Учимся по: <b>Числитель</b>\nВыбрано: <b>Знаменатель</b>", text)
+        self.assertIn("Расписание на 2 ноября 2026 года\n\nПары не сохранены.", text)
+
     async def test_html_formatting_escapes_and_formats_like_bot_cards(self) -> None:
         day = DaySchedule("Пн", "2026-11-02", [Lesson(1, "Химия & Биология", "Иванов <ст.>", "101/A")])
         await self.archive.save_day("group:1", "group", day, observed_at=datetime(2026, 11, 2, tzinfo=UTC),
