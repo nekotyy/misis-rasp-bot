@@ -8,6 +8,7 @@ from html import escape
 from src.miniapp_calendar import history_bounds, week_start
 from src.models import DaySchedule
 from src.schedule_archive import ScheduleDayArchive
+from src.schedule_service import ScheduleFormatter
 
 
 def parse_history_date(text: str, today: date) -> date:
@@ -44,14 +45,24 @@ async def history_week(
     for offset, name in enumerate(weekdays):
         current = monday + timedelta(days=offset)
         day_header = f"<b>{name}, {current:%d.%m.%Y}</b>" if html else f"{name}, {current:%d.%m.%Y}"
-        lines.append(f"\n{day_header}")
         if current < first or current > last:
-            lines.append("За пределами доступной истории.")
+            lines.extend((f"\n{day_header}", "За пределами доступной истории."))
             continue
         entries = by_date.get(current.isoformat(), [])
         if not entries:
-            lines.append("Расписание за этот день не сохранено.")
+            lines.extend((f"\n{day_header}", "Расписание за этот день не сохранено."))
             continue
+        if entries[0]["source_type"] == "teacher":
+            for entry in entries:
+                day = DaySchedule.from_dict(entry["content"])
+                empty_text = "Пар нет." if entry["completeness"] == "complete" else "Пары не сохранены."
+                if html:
+                    card = ScheduleFormatter.format_day_card(day, day.date_label, empty_text=empty_text)
+                else:
+                    card = ScheduleFormatter.format_day_plain(day, empty_text=empty_text)
+                lines.append(f"\n{card}")
+            continue
+        lines.append(f"\n{day_header}")
         for entry in entries:
             day = DaySchedule.from_dict(entry["content"])
             if entry["week_variant"]:

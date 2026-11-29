@@ -13,6 +13,7 @@ from src.config import Settings
 from src.db import Database
 from src.models import DaySchedule, Lesson
 from src.schedule_archive import ScheduleDayArchive
+from src.schedule_service import ScheduleFormatter
 from src.subscription_utils import make_group_subscription
 from src.telegram_bot import build_dispatcher
 from src.vk_bot import build_vk_bot
@@ -47,6 +48,60 @@ class HistoryBotsTests(unittest.IsolatedAsyncioTestCase):
         self.vk_today = patch("src.vk_bot.today_in_timezone", return_value=date(2026, 11, 15))
         self.vk_today.start()
         self.addCleanup(self.vk_today.stop)
+
+    async def test_teacher_history_opens_and_uses_regular_schedule_cards(self) -> None:
+        title = "Иванов И.И."
+        for platform, key in (("telegram", "teacher:5"), ("vk", "teacher-pending:иванов")):
+            await self.db.clear_user_subscription(platform, 42)
+            await self.db.set_user_subscription(
+                platform, 42, subscription_type="teacher", subscription_key=key, subscription_title=title,
+                subscription_url="", group_name=None, schedule_id=None,
+            )
+        day = DaySchedule("2 ноября 2026 года", "2026-11-02", [
+            Lesson(1, "Химия & Биология", "ИСП-25-1", "101"),
+            Lesson(1, "Физика", "ИСП-25-2", "102"),
+        ])
+        archive = ScheduleDayArchive(self.db.path)
+        for key in ("teacher:5", "teacher-pending:иванов"):
+            await archive.save_day(
+                key, "teacher", day, observed_at=datetime(2026, 11, 2, tzinfo=UTC),
+                origin="derived", completeness="unknown",
+            )
+
+        dispatcher = build_dispatcher(self.settings, self.db, MagicMock(), None, self.catalog)
+        telegram = AsyncMock()
+        telegram.send_message.return_value = SimpleNamespace(message_id=1)
+        user = SimpleNamespace(id=42, first_name="Тест", last_name=None, username=None)
+        message = SimpleNamespace(text="", bot=telegram, delete=AsyncMock(), chat=SimpleNamespace(id=42, type="private"), from_user=user)
+        schedule = next(h.callback for h in dispatcher.callback_query.handlers if h.callback.__name__ == "handle_schedule_callback")
+        history = next(h.callback for h in dispatcher.callback_query.handlers if h.callback.__name__ == "handle_history_callback")
+        text_handler = next(h.callback for h in dispatcher.message.handlers if h.callback.__name__ == "handle_text_message")
+        await schedule(SimpleNamespace(data="schedule:history", message=message, from_user=user, bot=telegram, answer=AsyncMock()))
+        self.assertIn(title, telegram.send_message.call_args.args[1])
+        self.assertNotIn("Введи название группы", telegram.send_message.call_args.args[1])
+        await history(SimpleNamespace(data="history:date", message=message, from_user=user, bot=telegram, answer=AsyncMock()))
+        message.text = "02.11.2026"
+        await text_handler(message)
+        telegram_text = telegram.send_message.call_args.args[1]
+        self.assertIn(ScheduleFormatter.format_day_card(day, day.date_label), telegram_text)
+        self.assertIn("Расписание за этот день не сохранено.", telegram_text)
+        self.assertEqual(telegram.send_message.call_args.kwargs["parse_mode"], ParseMode.HTML)
+
+        vk = build_vk_bot(self.settings, self.db, MagicMock(), None, self.catalog)
+
+        async def fake_request(method, params, version=None):
+            return {"response": [] if method == "users.get" else 1}
+
+        vk.api.request = AsyncMock(side_effect=fake_request)
+        handler = next(h.handler for h in vk.labeler.message_view.handlers if h.handler.__name__ == "all_messages_handler")
+        for text in ("История расписания", "Предыдущая неделя"):
+            await handler(SimpleNamespace(peer_id=42, from_id=42, text=text, action=None, attachments=[]))
+        sent = [c.args[1]["message"] for c in vk.api.request.call_args_list if c.args[0] == "messages.send"]
+        self.assertIn(title, sent[0])
+        self.assertNotIn("Введи название группы", sent[0])
+        self.assertIn(ScheduleFormatter.format_day_plain(day), sent[-1])
+        self.assertIn("Расписание за этот день не сохранено.", sent[-1])
+        self.catalog.find_group.assert_not_awaited()
 
     async def test_telegram_date_navigation_and_group_search(self) -> None:
         dispatcher = build_dispatcher(self.settings, self.db, MagicMock(), None, self.catalog)

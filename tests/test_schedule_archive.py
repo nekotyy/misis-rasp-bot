@@ -85,6 +85,42 @@ class ScheduleDayArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reference["content"]["lessons"][0]["subject"], "Физика")
         self.assertIsNone(await self.archive.get_reference("group:1", date(2026, 11, 5), today=date(2026, 11, 6)))
 
+    async def test_teacher_cancellation_requires_new_schedule_from_all_former_groups(self):
+        db = Database(self.path)
+        teacher_day = DaySchedule("5 ноября", "2026-11-05", [
+            Lesson(1, "Физика", "Группа 1", "101"),
+            Lesson(2, "Химия", "Группа 2", "102"),
+        ])
+        past_day = DaySchedule("4 ноября", "2026-11-04", teacher_day.lessons)
+
+        async def save_teacher(days, observed_at):
+            await db.save_snapshot(
+                "current", "h", ScheduleSnapshot("Иванов", observed_at, days), None, None,
+                source_type="teacher", source_key="teacher:1", archive_origin="derived",
+            )
+
+        async def save_group(number, days, observed_at):
+            title = f"Группа {number}"
+            await db.save_snapshot(
+                "current", "h", ScheduleSnapshot(title, observed_at, days), number, title,
+                source_type="group", source_key=f"group:{number}", archive_origin="site",
+            )
+
+        today = date(2026, 11, 5)
+        replacement = DaySchedule("5 ноября", "2026-11-05", [Lesson(1, "Физика", "Петров", "101")])
+        with patch.dict("os.environ", {"APP_TIMEZONE": "Europe/Moscow"}):
+            await save_teacher([past_day, teacher_day], self.now)
+            await save_group(1, [replacement], self.now + timedelta(minutes=1))
+            await save_teacher([], self.now + timedelta(minutes=2))
+            self.assertEqual(len((await self.archive.get_day("teacher:1", today))["content"]["lessons"]), 2)
+
+            await save_group(2, [replacement], self.now + timedelta(minutes=3))
+            await save_teacher([], self.now + timedelta(minutes=4))
+        cancelled = await self.archive.get_day("teacher:1", today)
+        self.assertEqual(cancelled["content"]["lessons"], [])
+        self.assertEqual(cancelled["completeness"], "complete")
+        self.assertEqual(len((await self.archive.get_day("teacher:1", date(2026, 11, 4)))["content"]["lessons"]), 2)
+
     async def test_snapshot_and_archive_both_roll_back_on_archive_failure(self):
         async with aiosqlite.connect(self.path) as db:
             await db.execute("CREATE TRIGGER archive_fail BEFORE INSERT ON schedule_day_archive BEGIN SELECT RAISE(ABORT, 'failed'); END")
