@@ -1,4 +1,4 @@
-﻿use serde_json::{json, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -402,10 +402,10 @@ impl VkEngine {
             return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
         }
 
-        if normalized == "статус" && is_admin {
-            let stats = crate::database::collect_admin_status(tx)?;
-            let text = crate::telegram_admin::format_admin_status_report(&stats);
-            let kb = vk_admin_monitor_keyboard();
+        if matches!(normalized.as_str(), "статус" | "обновить статус") && is_admin
+        {
+            let text = crate::admin_status::build(tx, context.settings, context.now)?;
+            let kb = vk_admin_status_keyboard();
             return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
         }
 
@@ -462,7 +462,7 @@ impl VkEngine {
                     ));
                 }
             }
-            let kb = vk_admin_monitor_keyboard();
+            let kb = vk_admin_daily_errors_keyboard();
             return Ok(Some(vec![vk_send_message(
                 peer_id,
                 &lines.join("\n"),
@@ -2524,6 +2524,14 @@ pub fn vk_admin_schedule_keyboard() -> Value {
         &["Импорт OCR JSON", "Управление Gemini"],
         &["Назад в админку"],
     ])
+}
+
+pub fn vk_admin_status_keyboard() -> Value {
+    vk_simple_keyboard(&[&["Ошибки за день"], &["Обновить статус", "Назад в админку"]])
+}
+
+pub fn vk_admin_daily_errors_keyboard() -> Value {
+    vk_simple_keyboard(&[&["Статус", "Назад в админку"]])
 }
 
 pub fn vk_admin_monitor_keyboard() -> Value {
