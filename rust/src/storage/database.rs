@@ -604,10 +604,42 @@ pub fn initialize(db: &mut Connection) -> Result<(), Box<dyn std::error::Error>>
             })
             .optional()
             .map_err(|_| "Существующая база не содержит совместимой версии миграций")?;
-        if version.as_deref() != Some(SCHEMA_HEAD) {
-            return Err("Версия существующей базы требует миграции; данные не изменены".into());
+        match version.as_deref() {
+            Some(SCHEMA_HEAD) => verify_schema(db)?,
+            Some(known) if crate::storage::schema_migrate::SUPPORTED_VERSIONS.contains(&known) => {
+                crate::storage::schema_migrate::migrate(
+                    db,
+                    include_str!("../../schema.sql"),
+                    SCHEMA_HEAD,
+                )?;
+                verify_schema(db)?;
+            }
+            None => {
+                // База без alembic_version, но с нашими таблицами: Python в этом
+                // случае ставит начальную ревизию и обновляет схему.
+                let recognizable: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='users')
+                        AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schedule_snapshots')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !recognizable {
+                    return Err("Существующая база не содержит совместимой версии миграций".into());
+                }
+                crate::storage::schema_migrate::migrate(
+                    db,
+                    include_str!("../../schema.sql"),
+                    SCHEMA_HEAD,
+                )?;
+                verify_schema(db)?;
+            }
+            Some(other) => {
+                return Err(format!(
+                "Версия базы {other} не поддерживается Rust-сервисом; обновите её Python-версией"
+            )
+                .into())
+            }
         }
-        verify_schema(db)?;
         crate::telegram_engine::ensure_schema(db)?;
     }
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
