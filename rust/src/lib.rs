@@ -118,5 +118,5 @@ pub mod sync;
 pub use integrations::{
     telegram_admin, telegram_audience, telegram_donate, telegram_engine, telegram_group,
     telegram_help, telegram_personalization, telegram_poll, telegram_report, telegram_ui,
-    vk_engine, vk_poll,
+    vk_engine, vk_poll, vk_runtime,
 };

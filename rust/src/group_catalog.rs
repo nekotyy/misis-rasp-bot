@@ -175,6 +175,22 @@ pub fn parse_university_groups(payload: &str, origin: &str) -> Result<Vec<GroupI
         .collect()
 }
 
+/// Корень сайта колледжа: `SCHEDULE_URL` может указывать на конкретную
+/// группу (`/rasp/600`), а каталог строится от корня.
+pub fn college_origin(schedule_url: &str) -> String {
+    let mut origin = schedule_url.trim_end_matches('/').to_owned();
+    if origin
+        .rsplit('/')
+        .next()
+        .is_some_and(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+    {
+        if let Some(index) = origin.rfind('/') {
+            origin.truncate(index);
+        }
+    }
+    origin
+}
+
 pub struct CatalogRefresh {
     pub groups: Vec<GroupInfo>,
     pub failed_departments: Vec<(i64, String)>,
@@ -361,5 +377,21 @@ mod parsing_tests {
         let university=parse_university_groups(r#"var database = {"groups":[{"value":12,"content":" ТЭ-26 ","faculty_id":4,"faculty_name":"Факультет"}]};"#,"http://university").unwrap();
         assert_eq!(university[0].schedule_id, Some(-12));
         assert_eq!(university[0].department_id, -4);
+    }
+
+    #[test]
+    fn college_origin_drops_group_path() {
+        assert_eq!(
+            college_origin("http://asu.sf-misis.ru/rasp/600"),
+            "http://asu.sf-misis.ru/rasp"
+        );
+        assert_eq!(
+            college_origin("http://asu.sf-misis.ru/"),
+            "http://asu.sf-misis.ru"
+        );
+        assert_eq!(
+            college_origin("http://asu.sf-misis.ru/rasp"),
+            "http://asu.sf-misis.ru/rasp"
+        );
     }
 }

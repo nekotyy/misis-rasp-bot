@@ -160,8 +160,8 @@
 | Исходный компонент | Назначение | Статус |
 | --- | --- | --- |
 | `src/main.py:main` / `shutdown` | Инициализация, жизненный цикл и корректное завершение всех подсистем | проверено (`rust/src/main.rs`) |
-| `start_telegram_polling`, `start_vk_polling`, `run_forever` | Запуск и восстановление приёмников после ошибок | проверено |
-| `telegram_polling_probe`, VK liveness, `log_memory` | Мониторинг приёма и памяти процесса | проверено |
+| `start_telegram_polling`, `start_vk_polling`, `run_forever` | Запуск и восстановление приёмников после ошибок | проверено (`main.rs`, `telegram_runtime.rs`, `vk_runtime.rs`): супервизоры, паузы перезапуска, чекпоинт после коммита |
+| `telegram_polling_probe`, VK liveness, `log_memory` | Мониторинг приёма и памяти процесса | не перенесено |
 | `warm_up_ocr_and_notify`, `should_notify_ocr_ready` | Прогрев OCR, ограничения повторных сообщений администратору | исключено по решению пользователя (Gemini OCR удалён) |
 | `RabbitMQBroker`, `OutboundMessage` | Публикация/потребление уведомлений и состояние брокера | не перенесено |
 | `OutboxBroker` | Транспорт задач outbox через RabbitMQ | не перенесено; есть локальное ядро SQLite outbox |

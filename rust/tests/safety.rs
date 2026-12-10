@@ -13,26 +13,22 @@ use tokio::sync::Mutex;
 use tower::ServiceExt;
 
 #[test]
-fn executable_refuses_platform_tokens_before_opening_database() {
-    for token_name in [
-        "TELEGRAM_BOT_TOKEN",
-        "VK_BOT_TOKEN",
-        "VK_MINIAPP_SECRET",
-        "VK_APP_SECRET",
-        "VK_CLIENT_SECRET",
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let database_path = dir.path().join("must-not-open.db");
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_misis-rasp-core"))
-            .current_dir(dir.path())
-            .env_clear()
-            .env("DATABASE_PATH", &database_path)
-            .env(token_name, "synthetic-token")
-            .output()
-            .unwrap();
-        assert!(!result.status.success(), "accepted {token_name}");
-        assert!(!database_path.exists(), "opened DB for {token_name}");
-    }
+fn executable_requires_openable_database_before_polling() {
+    // Токены больше не блокируют запуск: бот должен работать. Безопасность
+    // обеспечивает обязательное открытие хранилища: без него процесс падает
+    // до сетевых вызовов и не создаёт файлов.
+    let dir = tempfile::tempdir().unwrap();
+    let database_path = dir.path().join("missing").join("bot.db");
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_misis-rasp-core"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("DATABASE_PATH", &database_path)
+        .env("TELEGRAM_BOT_TOKEN", "synthetic-token")
+        .env("VK_BOT_TOKEN", "synthetic-token")
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "started without a database");
+    assert!(!database_path.exists(), "created a database on failure");
 }
 
 #[tokio::test]

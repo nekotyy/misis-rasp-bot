@@ -38,20 +38,28 @@ impl Deduplicator {
             seen: HashSet::new(),
         }
     }
-    pub fn is_duplicate(&mut self, update: &Value) -> bool {
+    pub fn seen(&self, update: &Value) -> bool {
+        dedup_key(update).is_some_and(|key| self.seen.contains(&key))
+    }
+    pub fn remember(&mut self, update: &Value) {
         let Some(key) = dedup_key(update) else {
-            return false;
+            return;
         };
-        if self.seen.contains(&key) {
-            return true;
+        if !self.seen.insert(key.clone()) {
+            return;
         }
-        self.seen.insert(key.clone());
         self.order.push_back(key);
         while self.order.len() > self.limit {
             if let Some(key) = self.order.pop_front() {
                 self.seen.remove(&key);
             }
         }
+    }
+    pub fn is_duplicate(&mut self, update: &Value) -> bool {
+        if self.seen(update) {
+            return true;
+        }
+        self.remember(update);
         false
     }
 }

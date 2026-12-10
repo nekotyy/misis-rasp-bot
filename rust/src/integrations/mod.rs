@@ -16,3 +16,4 @@ pub mod telegram_subgroup;
 pub mod telegram_ui;
 pub mod vk_engine;
 pub mod vk_poll;
+pub mod vk_runtime;

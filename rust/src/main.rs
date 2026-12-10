@@ -9,9 +9,20 @@ use misis_rasp_core::cron_sync::{
     BaselineTrigger, CleanupSchedule, SyncSchedule, SyncTrigger,
 };
 use misis_rasp_core::database;
+use misis_rasp_core::integrations::telegram_runtime;
 use misis_rasp_core::notification::ApiTransport;
+use misis_rasp_core::parser::ScheduleParser;
 use misis_rasp_core::scheduler::Scheduler;
+use misis_rasp_core::telegram_engine::{self, TelegramEngine};
+use misis_rasp_core::telegram_poll::TelegramLongPoll;
+use misis_rasp_core::vk_poll::VkLongPoll;
+use misis_rasp_core::vk_runtime::{self, VkRuntime};
 use misis_rasp_core::web_server::{create_router, AppState};
+
+/// Паузы перезапуска приёмников повторяют Python: Telegram 15 с, VK 5 с.
+const TELEGRAM_RESTART: Duration = Duration::from_secs(15);
+const VK_RESTART: Duration = Duration::from_secs(5);
+const VK_SETUP_RETRY: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,18 +33,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     });
 
-    // Пока бот и админка не прошли проверку совместимости, нельзя допускать
-    // запуск воркера доставки с настоящими токенами и существующей базой.
-    if !settings.telegram_bot_token.is_empty()
-        || !settings.vk_bot_token.is_empty()
-        || !settings.vk_miniapp_secret.is_empty()
-    {
-        return Err("Rust-версия ещё не готова к работе с токенами или секретом VK Mini App; используйте изолированную тестовую конфигурацию".into());
-    }
-
     println!("Подключение к базе данных {:?}", settings.database_path);
     let mut conn = rusqlite::Connection::open(&settings.database_path)?;
     database::initialize(&mut conn)?;
+    telegram_engine::ensure_schema(&conn)?;
     // Сеть каждого фонового задания не должна удерживать mutex веб-сервера.
     // Все подключения работают с той же проверенной базой в режиме WAL.
     let outbox_conn = database::connect_existing(&settings.database_path)?;
@@ -55,6 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let scheduler = Arc::new(Scheduler::new((*settings_arc).clone(), transport.clone())?);
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
     // 1. Фоновый воркер доставки сообщений из outbox
     let sched_outbox = scheduler.clone();
     let db_outbox = Arc::new(Mutex::new(outbox_conn));
@@ -74,14 +79,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sync_trigger = SyncTrigger::new(sync_tx);
     let sync_timezone = settings_arc.app_timezone.parse::<chrono_tz::Tz>()?;
     let sync_schedule = SyncSchedule::new()?;
-    let (_cron_shutdown_tx, cron_shutdown) = tokio::sync::watch::channel(false);
+    let cron_shutdown = shutdown_rx.clone();
     let baseline_shutdown = cron_shutdown.clone();
     let cleanup_shutdown = cron_shutdown.clone();
     let cron_trigger = sync_trigger.clone();
     let _sync_cron = tokio::spawn(async move {
-        if run_sync_cron(sync_schedule, sync_timezone, cron_trigger, cron_shutdown)
-            .await
-            .is_err()
+        if run_sync_cron(
+            sync_schedule,
+            sync_timezone,
+            cron_trigger,
+            cron_shutdown.clone(),
+        )
+        .await
+        .is_err()
         {
             eprintln!("Не удалось вычислить время следующей синхронизации");
         }
@@ -176,7 +186,177 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // 4. Веб-сервер axum (порт 8000 или из PORT)
+    // 4. Приём Telegram и VK.
+    let parser = Arc::new(ScheduleParser::new(
+        &settings_arc.schedule_url,
+        &settings_arc.university_schedule_url,
+        Duration::from_secs(20),
+        3,
+        Duration::from_secs(1),
+    )?);
+
+    // Каталог групп нужен поиску и вводу группы. Пустая база заполняется при
+    // старте, как ensure_loaded в Python; при недоступном сайте бот продолжает
+    // работу с тем, что уже сохранено.
+    {
+        let cached = {
+            let db = db_mutex.lock().await;
+            misis_rasp_core::group_catalog::load_groups(&db)?
+        };
+        if cached.is_empty() {
+            let college =
+                misis_rasp_core::group_catalog::college_origin(&settings_arc.schedule_url);
+            match misis_rasp_core::group_catalog::fetch_catalog(
+                &parser,
+                &college,
+                &settings_arc.university_schedule_url,
+                &cached,
+            )
+            .await
+            {
+                Ok(refresh) => {
+                    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+                    let mut db = db_mutex.lock().await;
+                    misis_rasp_core::group_catalog::save_groups(&mut db, &refresh.groups, &now)?;
+                    println!("Каталог групп загружен: {}", refresh.groups.len());
+                    if !refresh.failed_departments.is_empty() {
+                        eprintln!(
+                            "Не загружены отделения: {}",
+                            refresh.failed_departments.len()
+                        );
+                    }
+                }
+                Err(error) => eprintln!("Не удалось загрузить каталог групп: {error}"),
+            }
+        } else {
+            println!("Каталог групп: {} записей из базы", cached.len());
+        }
+    }
+
+    if settings_arc.telegram_bot_token.is_empty() {
+        println!("TELEGRAM_BOT_TOKEN не задан. Приём Telegram не запускается.");
+    }
+    if settings_arc.vk_bot_token.is_empty() {
+        println!("VK_BOT_TOKEN не задан. Приём VK не запускается.");
+    }
+    if !settings_arc.telegram_bot_token.is_empty() || !settings_arc.vk_bot_token.is_empty() {
+        let api = transport.clone();
+        let db = db_mutex.clone();
+        let settings = settings_arc.clone();
+        let parser = parser.clone();
+        let shutdown = shutdown_rx.clone();
+        // Приёмники держат подключение SQLite между сетевыми ожиданиями и
+        // поэтому не обязаны быть Send. Выделенный однопоточный runtime
+        // повторяет модель Python: боты не блокируют HTTP-сервер.
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("Не удалось запустить runtime приёмников: {error}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let telegram = async {
+                    if settings.telegram_bot_token.is_empty() {
+                        return;
+                    }
+                    let mut shutdown = shutdown.clone();
+                    let mut poll = TelegramLongPoll::new(25);
+                    let mut engine = TelegramEngine::default();
+                    loop {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        let reason = telegram_runtime::run_until_shutdown(
+                            &mut poll,
+                            &api,
+                            &mut engine,
+                            &db,
+                            &settings,
+                            Some(&parser),
+                            &mut shutdown,
+                        )
+                        .await;
+                        if reason == telegram_runtime::RuntimeStop::Shutdown {
+                            break;
+                        }
+                        eprintln!("Приём Telegram остановлен: {reason:?}. Перезапуск через 15 с.");
+                        tokio::select! {
+                            _ = tokio::time::sleep(TELEGRAM_RESTART) => {},
+                            _ = shutdown.changed() => {},
+                        }
+                    }
+                };
+                let vk = async {
+                    if settings.vk_bot_token.is_empty() {
+                        return;
+                    }
+                    let mut shutdown = shutdown.clone();
+                    let checkpoint = settings.database_path.with_extension("vk_polling.json");
+                    loop {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        let group_id = match vk_runtime::resolve_group_id(&api).await {
+                            Ok(group_id) => group_id,
+                            Err(_) => {
+                                eprintln!(
+                                    "Не удалось определить сообщество VK. Повтор через 15 с."
+                                );
+                                tokio::select! {
+                                    _ = tokio::time::sleep(VK_SETUP_RETRY) => {},
+                                    _ = shutdown.changed() => {},
+                                }
+                                continue;
+                            }
+                        };
+                        let poll = match VkLongPoll::with_checkpoint(
+                            group_id,
+                            25,
+                            checkpoint.clone(),
+                        ) {
+                            Ok(poll) => poll,
+                            Err(error) => {
+                                eprintln!(
+                                    "Не удалось открыть позицию VK long poll: {error}. Повтор через 15 с."
+                                );
+                                tokio::select! {
+                                    _ = tokio::time::sleep(VK_SETUP_RETRY) => {},
+                                    _ = shutdown.changed() => {},
+                                }
+                                continue;
+                            }
+                        };
+                        let mut runtime = VkRuntime::new(poll);
+                        loop {
+                            let reason = vk_runtime::run_until_shutdown(
+                                &mut runtime, &api, &db, &settings, &mut shutdown,
+                            )
+                            .await;
+                            if reason == vk_runtime::VkRuntimeStop::Shutdown {
+                                return;
+                            }
+                            eprintln!("Приём VK остановлен: {reason:?}. Перезапуск через 5 с.");
+                            tokio::select! {
+                                _ = tokio::time::sleep(VK_RESTART) => {},
+                                _ = shutdown.changed() => {},
+                            }
+                            if *shutdown.borrow() {
+                                return;
+                            }
+                        }
+                    }
+                };
+                tokio::join!(telegram, vk);
+            });
+        });
+    }
+
+    // 5. Веб-сервер axum (порт 8000 или из PORT)
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8000".into())
         .parse::<u16>()
@@ -190,12 +370,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Веб-сервер запущен на http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let shutdown_notify = shutdown_tx.clone();
     axum::serve(listener, router)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             tokio::signal::ctrl_c().await.ok();
             println!("Получен сигнал завершения. Остановка сервиса...");
+            let _ = shutdown_notify.send(true);
         })
         .await?;
 
+    // Даём приёмникам завершить текущий запрос и не подтвердить незавершённое.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     Ok(())
 }
