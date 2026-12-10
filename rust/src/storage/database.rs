@@ -1234,6 +1234,71 @@ pub fn pending_group_sources(conn: &Connection) -> rusqlite::Result<Vec<(String,
     Ok(result)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupUserStat {
+    pub group_name: String,
+    pub users_count: i64,
+    pub personal_count: i64,
+    pub chat_count: i64,
+    pub tg_chat_count: i64,
+    pub vk_chat_count: i64,
+}
+
+pub fn group_user_stats(conn: &Connection) -> rusqlite::Result<Vec<GroupUserStat>> {
+    let mut stmt = conn.prepare(
+        "SELECT subscription_title,
+                COUNT(*),
+                SUM(CASE WHEN (platform='telegram' AND user_id>0) OR (platform='vk' AND user_id<2000000000) THEN 1 ELSE 0 END),
+                SUM(CASE WHEN (platform='telegram' AND user_id<0) OR (platform='vk' AND user_id>=2000000000) THEN 1 ELSE 0 END),
+                SUM(CASE WHEN platform='telegram' AND user_id<0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN platform='vk' AND user_id>=2000000000 THEN 1 ELSE 0 END)
+         FROM users
+         WHERE subscription_type='group' AND subscription_title IS NOT NULL AND subscription_title!=''
+         GROUP BY subscription_key, subscription_title
+         ORDER BY users_count DESC, subscription_title ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(GroupUserStat {
+            group_name: row.get(0)?,
+            users_count: row.get(1)?,
+            personal_count: row.get(2)?,
+            chat_count: row.get(3)?,
+            tg_chat_count: row.get(4)?,
+            vk_chat_count: row.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn daily_change_groups(
+    conn: &Connection,
+    date_prefix: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let like = format!("{date_prefix}%");
+    let mut stmt = conn.prepare(
+        "SELECT source_title, MAX(created_at) FROM change_events
+         WHERE created_at LIKE ?
+         GROUP BY source_key, source_title
+         ORDER BY source_title",
+    )?;
+    let rows = stmt.query_map([like], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (title, created) = row?;
+        if let (Some(title), Some(created)) = (title, created) {
+            if !title.is_empty() && !created.is_empty() {
+                result.push((title, created));
+            }
+        }
+    }
+    Ok(result)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DailyErrorsSummary {
     pub total: i64,

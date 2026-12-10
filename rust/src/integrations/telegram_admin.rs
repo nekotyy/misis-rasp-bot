@@ -30,6 +30,11 @@ pub struct AdminFlow {
     pub broadcast_drafts: HashMap<i64, BroadcastDraft>,
     pub awaiting_json_import: HashSet<i64>,
     pub json_import_drafts: HashMap<i64, crate::json_import::ImportResult>,
+    pub lesson_drafts: HashMap<i64, Value>,
+    pub lesson_delete_drafts: HashMap<i64, Value>,
+    pub lesson_delete_one_drafts: HashMap<i64, Value>,
+    pub awaiting_import_lessons: HashSet<i64>,
+    pub import_lessons_drafts: HashMap<i64, Vec<crate::lesson_config::ImportedGroup>>,
 }
 
 fn cleanup_utc(timestamp: f64) -> rusqlite::Result<String> {
@@ -70,7 +75,12 @@ impl AdminFlow {
                 return true;
             }
             if let Some(id) = from_id {
-                if self.awaiting_broadcast.contains(&id) || self.awaiting_json_import.contains(&id)
+                if self.awaiting_broadcast.contains(&id)
+                    || self.awaiting_json_import.contains(&id)
+                    || self.awaiting_import_lessons.contains(&id)
+                    || self.lesson_drafts.contains_key(&id)
+                    || self.lesson_delete_drafts.contains_key(&id)
+                    || self.lesson_delete_one_drafts.contains_key(&id)
                 {
                     return true;
                 }
@@ -85,6 +95,11 @@ impl AdminFlow {
             || self.broadcast_drafts.contains_key(&user_id)
             || self.awaiting_json_import.contains(&user_id)
             || self.json_import_drafts.contains_key(&user_id)
+            || self.lesson_drafts.contains_key(&user_id)
+            || self.lesson_delete_drafts.contains_key(&user_id)
+            || self.lesson_delete_one_drafts.contains_key(&user_id)
+            || self.awaiting_import_lessons.contains(&user_id)
+            || self.import_lessons_drafts.contains_key(&user_id)
     }
 
     pub fn reset_user(&mut self, user_id: i64) {
@@ -92,6 +107,11 @@ impl AdminFlow {
         self.broadcast_drafts.remove(&user_id);
         self.awaiting_json_import.remove(&user_id);
         self.json_import_drafts.remove(&user_id);
+        self.lesson_drafts.remove(&user_id);
+        self.lesson_delete_drafts.remove(&user_id);
+        self.lesson_delete_one_drafts.remove(&user_id);
+        self.awaiting_import_lessons.remove(&user_id);
+        self.import_lessons_drafts.remove(&user_id);
     }
 
     pub fn handle(
@@ -198,6 +218,24 @@ impl AdminFlow {
                     &format!("<b>Очистка базы завершена!</b>\n\nУдалено устаревших записей: <b>{cleaned}</b>."),
                     Some(admin_back_keyboard()),
                 )]));
+            }
+
+            if is_admin {
+                if let Some(draft) = self.lesson_drafts.get(&user.user_id).cloned() {
+                    return self.handle_lesson_step(tx, chat_id, user, context, text, draft, now);
+                }
+                if let Some(draft) = self.lesson_delete_drafts.get(&user.user_id).cloned() {
+                    return self
+                        .handle_lesson_delete_step(tx, chat_id, user, context, text, draft, now);
+                }
+                if let Some(draft) = self.lesson_delete_one_drafts.get(&user.user_id).cloned() {
+                    return self.handle_lesson_delete_one_step(
+                        tx, chat_id, user, context, text, draft, now,
+                    );
+                }
+                if self.awaiting_import_lessons.contains(&user.user_id) && !text.starts_with('/') {
+                    return self.handle_import_lessons_text(tx, chat_id, user, context, text, now);
+                }
             }
 
             // Если администратор вводит текст рассылки
@@ -308,6 +346,14 @@ impl AdminFlow {
                     | "counter_sync"
                     | "counter_sync:today"
                     | "counter_sync:yesterday"
+                    | "lesson_add"
+                    | "lesson_edit"
+                    | "lesson_delete"
+                    | "lesson_delete_one"
+                    | "lesson_confirm"
+                    | "lesson_confirm_force"
+                    | "lesson_delete_confirm"
+                    | "lesson_delete_one_confirm"
             ) || (action.starts_with("sec:")
                 && matches!(&action[4..], "schedule" | "counters" | "people" | "service")))
         {
@@ -587,6 +633,70 @@ impl AdminFlow {
             }
         }
 
+        if matches!(action, "download_counters" | "download_db") {
+            return Ok(vec![answer_callback(
+                callback_id,
+                Some("Выгрузка файлов ещё не перенесена."),
+                true,
+            )]);
+        }
+
+        if action == "course_stats" {
+            let report = crate::course_stats::collect(tx, context.now.date())
+                .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+            let text = crate::course_stats::format_report(&report, true);
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, &text, Some(admin_back_keyboard())),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
+
+        if action == "last_change" {
+            let date = context.now.date().format("%Y-%m-%d").to_string();
+            let rows = crate::database::daily_change_groups(tx, &date)?;
+            let text = format_daily_change_report("Последние изменения за сегодня", &rows);
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, &text, Some(admin_back_keyboard())),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
+
+        if action == "group_info" {
+            let rows = crate::database::group_user_stats(tx)?;
+            let text = format_group_user_stats(&rows);
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, &text, Some(admin_back_keyboard())),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
+
+        if action == "test" {
+            let broadcast = crate::notification::Broadcast {
+                event_id: &format!("test-broadcast-{}", context.timestamp as u64),
+                plain: "Тестовое уведомление: бот активен и рассылка работает.",
+                telegram: None,
+                vk: None,
+                campaign: "notification",
+                target_platform: "all",
+                audience: "all",
+                schedule_id: None,
+                subscription_key: None,
+                subgroup: None,
+            };
+            let count = crate::notification::enqueue_broadcast_in_transaction(
+                tx,
+                &broadcast,
+                context.timestamp,
+            )?;
+            let text = format!(
+                "<b>Тестовая рассылка</b>\n\nСообщение поставлено в очередь: <b>{count}</b>."
+            );
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, &text, Some(admin_back_keyboard())),
+                answer_callback(callback_id, Some("Тестовая рассылка запущена"), false),
+            ]);
+        }
+
         // Рассылка (Broadcast)
         if action == "broadcast" {
             self.awaiting_broadcast.insert(user.user_id);
@@ -700,8 +810,900 @@ impl AdminFlow {
             ]);
         }
 
+        if matches!(action, "lesson_add" | "lesson_edit") {
+            let mode = if action == "lesson_edit" {
+                "edit"
+            } else {
+                "add"
+            };
+            let draft = json!({"step": "group", "mode": mode});
+            self.lesson_drafts.insert(user.user_id, draft.clone());
+            let text = lesson_prompt("group", Some(&draft), None);
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, &text, None),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
+
+        if action == "lesson_skip_passed" {
+            let Some(mut draft) = self.lesson_drafts.get(&user.user_id).cloned() else {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Пропустить можно только на шаге прошедших пар."),
+                    true,
+                )]);
+            };
+            if draft.get("step").and_then(Value::as_str) != Some("passed") {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Пропустить можно только на шаге прошедших пар."),
+                    true,
+                )]);
+            }
+            draft["passed"] = json!(0);
+            draft["step"] = json!("total");
+            self.lesson_drafts.insert(user.user_id, draft.clone());
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    &lesson_prompt("total", Some(&draft), None),
+                    None,
+                ),
+                answer_callback(callback_id, Some("Пропущено"), false),
+            ]);
+        }
+
+        if action == "lesson_cancel" {
+            self.lesson_drafts.remove(&user.user_id);
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    &format_admin_panel(),
+                    Some(admin_main_keyboard()),
+                ),
+                answer_callback(callback_id, Some("Отменено"), false),
+            ]);
+        }
+
+        if action == "lesson_delete" {
+            let draft = json!({"step": "group"});
+            self.lesson_delete_drafts
+                .insert(user.user_id, draft.clone());
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    &lesson_delete_prompt("group", Some(&draft), None),
+                    None,
+                ),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
+
+        if action == "lesson_delete_one" {
+            let draft = json!({"step": "group"});
+            self.lesson_delete_one_drafts
+                .insert(user.user_id, draft.clone());
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    &lesson_delete_one_prompt("group", Some(&draft), None),
+                    None,
+                ),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
+
+        if matches!(action, "lesson_delete_cancel" | "lesson_delete_one_cancel") {
+            self.lesson_delete_drafts.remove(&user.user_id);
+            self.lesson_delete_one_drafts.remove(&user.user_id);
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    &format_admin_panel(),
+                    Some(admin_main_keyboard()),
+                ),
+                answer_callback(callback_id, Some("Отменено"), false),
+            ]);
+        }
+
+        if matches!(action, "lesson_confirm" | "lesson_confirm_force") {
+            let Some(draft) = self.lesson_drafts.get(&user.user_id).cloned() else {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Черновик не найден."),
+                    true,
+                )]);
+            };
+            let force = action == "lesson_confirm_force";
+            match self.apply_lesson_draft(tx, user.user_id, &draft, context, now, force) {
+                Ok(message) => {
+                    return Ok(vec![
+                        edit_or_send(chat_id, message_id, &message, Some(admin_main_keyboard())),
+                        answer_callback(callback_id, Some("Сохранено"), false),
+                    ])
+                }
+                Err(errors) => {
+                    let text = format!(
+                        "<b>Ошибка валидации</b>\n\n{}",
+                        crate::format::escape_html(&errors)
+                    );
+                    return Ok(vec![
+                        edit_or_send(chat_id, message_id, &text, Some(lesson_force_keyboard())),
+                        answer_callback(callback_id, Some("Есть ошибки"), false),
+                    ]);
+                }
+            }
+        }
+
+        if action == "lesson_delete_confirm" {
+            let Some(draft) = self.lesson_delete_drafts.get(&user.user_id).cloned() else {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Черновик не найден."),
+                    true,
+                )]);
+            };
+            let path = &context.settings.lesson_counters_path;
+            let mut payload = match crate::lesson_counters::read_config(path) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    return Ok(vec![answer_callback(
+                        callback_id,
+                        Some(&format!("Не удалось прочитать конфиг: {error}")),
+                        true,
+                    )])
+                }
+            };
+            let schedule_id = draft
+                .get("schedule_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if crate::lesson_config::delete_group(&mut payload, schedule_id) == 0 {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Группа не найдена в конфиге."),
+                    true,
+                )]);
+            }
+            if let Err(error) = crate::lesson_counters::save_config(path, &payload) {
+                return Ok(vec![answer_callback(callback_id, Some(&error), true)]);
+            }
+            let _ = crate::lesson_counters::sync_config(path, tx, context.groups, now);
+            self.lesson_delete_drafts.remove(&user.user_id);
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    "<b>Пары удалены.</b>",
+                    Some(admin_main_keyboard()),
+                ),
+                answer_callback(callback_id, Some("Удалено"), false),
+            ]);
+        }
+
+        if action == "lesson_delete_one_confirm" {
+            let Some(draft) = self.lesson_delete_one_drafts.get(&user.user_id).cloned() else {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Черновик не найден."),
+                    true,
+                )]);
+            };
+            let path = &context.settings.lesson_counters_path;
+            let mut payload = match crate::lesson_counters::read_config(path) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    return Ok(vec![answer_callback(
+                        callback_id,
+                        Some(&format!("Не удалось прочитать конфиг: {error}")),
+                        true,
+                    )])
+                }
+            };
+            let schedule_id = draft
+                .get("schedule_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let subject = draft.get("subject").and_then(Value::as_str).unwrap_or("");
+            let teacher = draft.get("teacher").and_then(Value::as_str).unwrap_or("");
+            if crate::lesson_config::delete_subject(&mut payload, schedule_id, subject, teacher)
+                == 0
+            {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Пара не найдена в конфиге."),
+                    true,
+                )]);
+            }
+            if let Err(error) = crate::lesson_counters::save_config(path, &payload) {
+                return Ok(vec![answer_callback(callback_id, Some(&error), true)]);
+            }
+            let _ = crate::lesson_counters::sync_config(path, tx, context.groups, now);
+            self.lesson_delete_one_drafts.remove(&user.user_id);
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    "<b>Пара удалена.</b>",
+                    Some(admin_main_keyboard()),
+                ),
+                answer_callback(callback_id, Some("Удалено"), false),
+            ]);
+        }
+
+        if action == "import_lessons" {
+            self.awaiting_import_lessons.insert(user.user_id);
+            self.import_lessons_drafts.remove(&user.user_id);
+            let prompt = "<b>Импорт пар из JSON</b>\n\nОтправь <b>JSON-файл</b> документа или пришли JSON-текст сообщением.\n\nПример формата JSON:\n<code>{\n  \"groups\": [\n    {\n      \"group_name\": \"ИСП-25-1\",\n      \"subjects\": [\n        {\"subject\": \"Литература\", \"teacher\": \"Волошина Н. В.\", \"passed\": 10, \"total\": 62}\n      ]\n    }\n  ]\n}</code>";
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, prompt, Some(import_input_keyboard())),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
+
+        if action == "import_lessons_cancel" {
+            self.awaiting_import_lessons.remove(&user.user_id);
+            self.import_lessons_drafts.remove(&user.user_id);
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    &format_admin_panel(),
+                    Some(admin_main_keyboard()),
+                ),
+                answer_callback(callback_id, Some("Импорт отменен"), false),
+            ]);
+        }
+
+        if action == "import_lessons_confirm" {
+            let Some(groups) = self.import_lessons_drafts.get(&user.user_id).cloned() else {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Данные для импорта устарели. Начни заново."),
+                    true,
+                )]);
+            };
+            let path = &context.settings.lesson_counters_path;
+            let mut payload = match crate::lesson_counters::read_config(path) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    return Ok(vec![answer_callback(
+                        callback_id,
+                        Some(&format!("Не удалось прочитать конфиг: {error}")),
+                        true,
+                    )])
+                }
+            };
+            let (group_count, subject_count) =
+                crate::lesson_config::apply_import(&mut payload, &groups, context.groups);
+            if let Err(error) = crate::lesson_counters::save_config(path, &payload) {
+                return Ok(vec![answer_callback(callback_id, Some(&error), true)]);
+            }
+            let _ = crate::lesson_counters::sync_config(path, tx, context.groups, now);
+            self.awaiting_import_lessons.remove(&user.user_id);
+            self.import_lessons_drafts.remove(&user.user_id);
+            let text = format!(
+                "<b>Импорт пар успешно завершен!</b>\n\nИмпортировано/обновлено: <b>{group_count}</b> групп, <b>{subject_count}</b> пар."
+            );
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, &text, Some(admin_main_keyboard())),
+                answer_callback(callback_id, Some("Импорт завершен"), false),
+            ]);
+        }
+
         Ok(vec![answer_callback(callback_id, None, false)])
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_lesson_step(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        chat_id: i64,
+        user: &UserRecord,
+        context: &EngineContext<'_>,
+        text: &str,
+        draft: Value,
+        now: &str,
+    ) -> rusqlite::Result<Option<Vec<BotAction>>> {
+        let step = draft
+            .get("step")
+            .and_then(Value::as_str)
+            .unwrap_or("group")
+            .to_string();
+        let text = text.trim();
+        let mut draft = draft;
+        match step.as_str() {
+            "group" => {
+                let Some((schedule_id, group_name)) = resolve_lesson_group(context, text) else {
+                    let prompt = lesson_prompt("group", Some(&draft), Some("Группа не найдена."));
+                    return Ok(Some(vec![send_message(chat_id, &prompt, None)]));
+                };
+                draft["schedule_id"] = json!(schedule_id);
+                draft["group_name"] = json!(group_name);
+                draft["step"] = json!("subject");
+                self.lesson_drafts.insert(user.user_id, draft.clone());
+                Ok(Some(vec![send_message(
+                    chat_id,
+                    &lesson_prompt("subject", Some(&draft), None),
+                    None,
+                )]))
+            }
+            "subject" => {
+                if text.is_empty() {
+                    let prompt = lesson_prompt(
+                        "subject",
+                        Some(&draft),
+                        Some("Дисциплина не может быть пустой."),
+                    );
+                    return Ok(Some(vec![send_message(chat_id, &prompt, None)]));
+                }
+                draft["subject"] = json!(text);
+                draft["step"] = json!("teacher");
+                self.lesson_drafts.insert(user.user_id, draft.clone());
+                Ok(Some(vec![send_message(
+                    chat_id,
+                    &lesson_prompt("teacher", Some(&draft), None),
+                    None,
+                )]))
+            }
+            "teacher" => {
+                if text.is_empty() {
+                    let prompt = lesson_prompt(
+                        "teacher",
+                        Some(&draft),
+                        Some("Преподаватель не может быть пустым."),
+                    );
+                    return Ok(Some(vec![send_message(chat_id, &prompt, None)]));
+                }
+                draft["teacher"] = json!(text);
+                draft["step"] = json!("passed");
+                self.lesson_drafts.insert(user.user_id, draft.clone());
+                Ok(Some(vec![send_message(
+                    chat_id,
+                    &lesson_prompt("passed", Some(&draft), None),
+                    Some(lesson_input_keyboard()),
+                )]))
+            }
+            "passed" => {
+                let Ok(value) = text.parse::<i64>() else {
+                    let prompt = lesson_prompt("passed", Some(&draft), Some("Нужно число."));
+                    return Ok(Some(vec![send_message(
+                        chat_id,
+                        &prompt,
+                        Some(lesson_input_keyboard()),
+                    )]));
+                };
+                draft["passed"] = json!(value.max(0));
+                draft["step"] = json!("total");
+                self.lesson_drafts.insert(user.user_id, draft.clone());
+                Ok(Some(vec![send_message(
+                    chat_id,
+                    &lesson_prompt("total", Some(&draft), None),
+                    None,
+                )]))
+            }
+            "total" => {
+                let Ok(value) = text.parse::<i64>() else {
+                    let prompt = lesson_prompt("total", Some(&draft), Some("Нужно число."));
+                    return Ok(Some(vec![send_message(chat_id, &prompt, None)]));
+                };
+                draft["total"] = json!(value.max(0));
+                draft["step"] = json!("confirm");
+                self.lesson_drafts.insert(user.user_id, draft.clone());
+                Ok(Some(vec![send_message(
+                    chat_id,
+                    &lesson_preview(&draft),
+                    Some(lesson_confirm_keyboard()),
+                )]))
+            }
+            _ => {
+                let _ = tx;
+                let _ = now;
+                Ok(None)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_lesson_delete_step(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        chat_id: i64,
+        user: &UserRecord,
+        context: &EngineContext<'_>,
+        text: &str,
+        draft: Value,
+        _now: &str,
+    ) -> rusqlite::Result<Option<Vec<BotAction>>> {
+        let _ = tx;
+        let Some((schedule_id, group_name)) = resolve_lesson_group(context, text.trim()) else {
+            let prompt = lesson_delete_prompt("group", Some(&draft), Some("Группа не найдена."));
+            return Ok(Some(vec![send_message(chat_id, &prompt, None)]));
+        };
+        let mut draft = draft;
+        draft["schedule_id"] = json!(schedule_id);
+        draft["group_name"] = json!(group_name);
+        draft["step"] = json!("confirm");
+        self.lesson_delete_drafts
+            .insert(user.user_id, draft.clone());
+        Ok(Some(vec![send_message(
+            chat_id,
+            &lesson_delete_prompt("confirm", Some(&draft), None),
+            Some(lesson_delete_confirm_keyboard()),
+        )]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_lesson_delete_one_step(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        chat_id: i64,
+        user: &UserRecord,
+        context: &EngineContext<'_>,
+        text: &str,
+        draft: Value,
+        _now: &str,
+    ) -> rusqlite::Result<Option<Vec<BotAction>>> {
+        let _ = tx;
+        let text = text.trim();
+        let mut draft = draft;
+        let step = draft.get("step").and_then(Value::as_str).unwrap_or("group");
+        match step {
+            "group" => {
+                let Some((schedule_id, group_name)) = resolve_lesson_group(context, text) else {
+                    let prompt =
+                        lesson_delete_one_prompt("group", Some(&draft), Some("Группа не найдена."));
+                    return Ok(Some(vec![send_message(chat_id, &prompt, None)]));
+                };
+                draft["schedule_id"] = json!(schedule_id);
+                draft["group_name"] = json!(group_name);
+                draft["step"] = json!("subject");
+                self.lesson_delete_one_drafts
+                    .insert(user.user_id, draft.clone());
+                Ok(Some(vec![send_message(
+                    chat_id,
+                    &lesson_delete_one_prompt("subject", Some(&draft), None),
+                    None,
+                )]))
+            }
+            "subject" => {
+                if text.is_empty() {
+                    let prompt = lesson_delete_one_prompt(
+                        "subject",
+                        Some(&draft),
+                        Some("Дисциплина не может быть пустой."),
+                    );
+                    return Ok(Some(vec![send_message(chat_id, &prompt, None)]));
+                }
+                draft["subject"] = json!(text);
+                draft["step"] = json!("teacher");
+                self.lesson_delete_one_drafts
+                    .insert(user.user_id, draft.clone());
+                Ok(Some(vec![send_message(
+                    chat_id,
+                    &lesson_delete_one_prompt("teacher", Some(&draft), None),
+                    None,
+                )]))
+            }
+            "teacher" => {
+                if text.is_empty() {
+                    let prompt = lesson_delete_one_prompt(
+                        "teacher",
+                        Some(&draft),
+                        Some("Преподаватель не может быть пустым."),
+                    );
+                    return Ok(Some(vec![send_message(chat_id, &prompt, None)]));
+                }
+                draft["teacher"] = json!(text);
+                draft["step"] = json!("confirm");
+                self.lesson_delete_one_drafts
+                    .insert(user.user_id, draft.clone());
+                Ok(Some(vec![send_message(
+                    chat_id,
+                    &lesson_delete_one_prompt("confirm", Some(&draft), None),
+                    Some(lesson_delete_one_confirm_keyboard()),
+                )]))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn handle_import_lessons_text(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        chat_id: i64,
+        user: &UserRecord,
+        context: &EngineContext<'_>,
+        text: &str,
+        _now: &str,
+    ) -> rusqlite::Result<Option<Vec<BotAction>>> {
+        let _ = tx;
+        let parsed = match crate::lesson_config::parse_import(text) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let message = format!(
+                    "<b>Ошибка обработки JSON:</b>\n{}\n\nПроверь формат и отправь повторно.",
+                    crate::format::escape_html(&error)
+                );
+                return Ok(Some(vec![send_message(
+                    chat_id,
+                    &message,
+                    Some(import_input_keyboard()),
+                )]));
+            }
+        };
+        self.import_lessons_drafts
+            .insert(user.user_id, parsed.clone());
+        self.awaiting_import_lessons.remove(&user.user_id);
+        let (preview, _, _) =
+            crate::lesson_config::format_import_preview(&parsed, context.groups, true);
+        Ok(Some(vec![send_message(
+            chat_id,
+            &preview,
+            Some(import_preview_keyboard()),
+        )]))
+    }
+
+    fn apply_lesson_draft(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        user_id: i64,
+        draft: &Value,
+        context: &EngineContext<'_>,
+        now: &str,
+        force: bool,
+    ) -> Result<String, String> {
+        let path = &context.settings.lesson_counters_path;
+        let mut payload = crate::lesson_counters::read_config(path).map_err(|e| e.to_string())?;
+        let schedule_id = draft
+            .get("schedule_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let group_name = draft
+            .get("group_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let input = crate::lesson_config::SubjectInput {
+            schedule_id,
+            group_name,
+            subject: draft
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            teacher: draft
+                .get("teacher")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            passed: draft
+                .get("passed")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0),
+            total: draft
+                .get("total")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0),
+        };
+        let replaced = crate::lesson_config::upsert_subject(&mut payload, &input);
+        if !force {
+            let problems = crate::lesson_config::validate(&payload);
+            let errors: Vec<&str> = problems
+                .iter()
+                .filter(|problem| problem.error)
+                .map(|problem| problem.message.as_str())
+                .collect();
+            if !errors.is_empty() {
+                return Err(errors.join("\n"));
+            }
+        }
+        crate::lesson_counters::save_config(path, &payload)?;
+        crate::lesson_counters::sync_config(path, tx, context.groups, now)?;
+        self.lesson_drafts.remove(&user_id);
+        let edit_mode = draft.get("mode").and_then(Value::as_str) == Some("edit");
+        Ok(if replaced || edit_mode {
+            if force {
+                "<b>Пара изменена (без строгой валидации).</b>".into()
+            } else {
+                "<b>Пара изменена.</b>".into()
+            }
+        } else if force {
+            "<b>Пара добавлена (без строгой валидации).</b>".into()
+        } else {
+            "<b>Пара добавлена.</b>".into()
+        })
+    }
+}
+
+fn resolve_lesson_group(context: &EngineContext<'_>, text: &str) -> Option<(i64, String)> {
+    if let Ok(schedule_id) = text.parse::<i64>() {
+        let name = context
+            .groups
+            .by_id(schedule_id)
+            .map(|group| group.group_name.clone())
+            .unwrap_or_else(|| schedule_id.to_string());
+        return Some((schedule_id, name));
+    }
+    let group = context.groups.find(text)?;
+    Some((group.schedule_id?, group.group_name.clone()))
+}
+
+fn lesson_prompt(step: &str, draft: Option<&Value>, error: Option<&str>) -> String {
+    let header = match draft
+        .and_then(|draft| draft.get("mode"))
+        .and_then(Value::as_str)
+    {
+        Some("edit") => "Редактирование пары",
+        _ => "Добавление пары",
+    };
+    let prompt = match step {
+        "group" => "Шаг 1/5. Укажите группу или schedule_id.",
+        "subject" => "Шаг 2/5. Укажите название дисциплины.",
+        "teacher" => "Шаг 3/5. Укажите ФИО преподавателя.",
+        "passed" => "Шаг 4/5. Сколько пар уже прошло (число)?",
+        "total" => "Шаг 5/5. Сколько пар запланировано всего (число)?",
+        _ => "Продолжайте ввод.",
+    };
+    let mut lines = vec![
+        header.to_string(),
+        "───────────────────────────".into(),
+        prompt.into(),
+    ];
+    if let Some(group_name) = draft
+        .and_then(|draft| draft.get("group_name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        lines.push(String::new());
+        lines.push(format!(
+            "• Группа: {}.",
+            crate::format::escape_html(group_name)
+        ));
+    }
+    if let Some(error) = error {
+        lines.push(String::new());
+        lines.push(format!("Ошибка: {}.", crate::format::escape_html(error)));
+    }
+    lines.push("───────────────────────────".into());
+    lines.push("Для отмены используйте /cancel.".into());
+    lines.join("\n")
+}
+
+fn lesson_preview(draft: &Value) -> String {
+    let value = |key: &str| {
+        draft
+            .get(key)
+            .map(|value| match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    };
+    [
+        "<b>Проверка данных пары</b>".to_string(),
+        "───────────────────────────".to_string(),
+        format!(
+            "• Группа: <b>{}</b>.",
+            crate::format::escape_html(&value("group_name"))
+        ),
+        format!(
+            "• Schedule ID: <b>{}</b>.",
+            crate::format::escape_html(&value("schedule_id"))
+        ),
+        format!(
+            "• Дисциплина: <b>{}</b>.",
+            crate::format::escape_html(&value("subject"))
+        ),
+        format!(
+            "• Преподаватель: <b>{}</b>.",
+            crate::format::escape_html(&value("teacher"))
+        ),
+        format!(
+            "• Пройдено пар: <b>{}</b>.",
+            crate::format::escape_html(&value("passed"))
+        ),
+        format!(
+            "• Всего пар: <b>{}</b>.",
+            crate::format::escape_html(&value("total"))
+        ),
+        "───────────────────────────".to_string(),
+        "Подтвердить сохранение пары?".to_string(),
+    ]
+    .join("\n")
+}
+
+fn lesson_input_keyboard() -> Value {
+    json!({"inline_keyboard":[
+        [{"text":"Пропустить","callback_data":"admin:lesson_skip_passed"}],
+        [{"text":"Отменить","callback_data":"admin:lesson_cancel"}]
+    ]})
+}
+
+fn lesson_confirm_keyboard() -> Value {
+    json!({"inline_keyboard":[
+        [{"text":"Подтвердить","callback_data":"admin:lesson_confirm"}],
+        [{"text":"Отменить","callback_data":"admin:lesson_cancel"}]
+    ]})
+}
+
+fn lesson_force_keyboard() -> Value {
+    json!({"inline_keyboard":[
+        [{"text":"Сохранить несмотря на ошибки","callback_data":"admin:lesson_confirm_force"}],
+        [{"text":"Отменить","callback_data":"admin:lesson_cancel"}]
+    ]})
+}
+
+fn lesson_delete_prompt(step: &str, draft: Option<&Value>, error: Option<&str>) -> String {
+    let prompt = match step {
+        "group" => "Шаг 1/2. Укажите группу или schedule_id.",
+        "confirm" => "Шаг 2/2. Подтвердите удаление всех пар у выбранной группы.",
+        _ => "Продолжайте ввод.",
+    };
+    let mut lines = vec![
+        "<b>Удаление всех пар группы</b>".to_string(),
+        "───────────────────────────".into(),
+        prompt.into(),
+    ];
+    if let Some(group_name) = draft
+        .and_then(|draft| draft.get("group_name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    {
+        lines.push(String::new());
+        lines.push(format!(
+            "• Группа: <b>{}</b>.",
+            crate::format::escape_html(group_name)
+        ));
+    }
+    if let Some(error) = error {
+        lines.push(String::new());
+        lines.push(format!(
+            "<b>Ошибка:</b> {}.",
+            crate::format::escape_html(error)
+        ));
+    }
+    lines.push("───────────────────────────".into());
+    lines.push("Для отмены используйте /cancel.".into());
+    lines.join("\n")
+}
+
+fn lesson_delete_confirm_keyboard() -> Value {
+    json!({"inline_keyboard":[
+        [{"text":"Подтвердить","callback_data":"admin:lesson_delete_confirm"}],
+        [{"text":"Отменить","callback_data":"admin:lesson_delete_cancel"}]
+    ]})
+}
+
+fn lesson_delete_one_prompt(step: &str, draft: Option<&Value>, error: Option<&str>) -> String {
+    let prompt = match step {
+        "group" => "Шаг 1/4. Укажите группу или schedule_id.",
+        "subject" => "Шаг 2/4. Укажите дисциплину.",
+        "teacher" => "Шаг 3/4. Укажите преподавателя.",
+        "confirm" => "Шаг 4/4. Подтвердите удаление пары.",
+        _ => "Продолжайте ввод.",
+    };
+    let mut lines = vec![
+        "<b>Удаление пары</b>".to_string(),
+        "───────────────────────────".into(),
+        prompt.into(),
+    ];
+    for (key, label) in [
+        ("group_name", "Группа"),
+        ("subject", "Дисциплина"),
+        ("teacher", "Преподаватель"),
+    ] {
+        if let Some(value) = draft
+            .and_then(|draft| draft.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            lines.push(format!(
+                "• {label}: <b>{}</b>.",
+                crate::format::escape_html(value)
+            ));
+        }
+    }
+    if let Some(error) = error {
+        lines.push(String::new());
+        lines.push(format!(
+            "<b>Ошибка:</b> {}.",
+            crate::format::escape_html(error)
+        ));
+    }
+    lines.push("───────────────────────────".into());
+    lines.push("Для отмены используйте /cancel.".into());
+    lines.join("\n")
+}
+
+fn lesson_delete_one_confirm_keyboard() -> Value {
+    json!({"inline_keyboard":[
+        [{"text":"Подтвердить","callback_data":"admin:lesson_delete_one_confirm"}],
+        [{"text":"Отменить","callback_data":"admin:lesson_delete_one_cancel"}]
+    ]})
+}
+
+fn import_input_keyboard() -> Value {
+    json!({"inline_keyboard":[[{"text":"Отменить","callback_data":"admin:import_lessons_cancel"}]]})
+}
+
+fn import_preview_keyboard() -> Value {
+    json!({"inline_keyboard":[
+        [{"text":"Подтвердить импорт","callback_data":"admin:import_lessons_confirm"}],
+        [{"text":"Отменить","callback_data":"admin:import_lessons_cancel"}]
+    ]})
+}
+
+fn format_daily_change_report(title: &str, rows: &[(String, String)]) -> String {
+    let mut lines = vec![
+        format!("<b>{title}</b>"),
+        "───────────────────────────".into(),
+    ];
+    if rows.is_empty() {
+        lines.push("Сегодня изменений расписания пока не было.".into());
+        return lines.join("\n");
+    }
+    lines.push(format!("Всего изменений: <b>{}</b>.", rows.len()));
+    lines.push("───────────────────────────".into());
+    for (index, (name, time)) in rows.iter().enumerate() {
+        lines.push(format!(
+            "{}. <b>{}</b> — <b>{}</b>.",
+            index + 1,
+            crate::format::escape_html(name),
+            crate::format::escape_html(time)
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_group_user_stats(rows: &[crate::database::GroupUserStat]) -> String {
+    let mut lines = vec![
+        "<b>Информация по учебным группам</b>".to_string(),
+        "───────────────────────────".into(),
+    ];
+    if rows.is_empty() {
+        lines.push("Пока нет пользователей с выбранной учебной группой.".into());
+        return lines.join("\n");
+    }
+    let total_users: i64 = rows.iter().map(|row| row.users_count).sum();
+    let total_personal: i64 = rows.iter().map(|row| row.personal_count).sum();
+    let total_chats: i64 = rows.iter().map(|row| row.chat_count).sum();
+    lines.push(format!(
+        "• Всего групп с подписчиками: <b>{}</b>.",
+        rows.len()
+    ));
+    lines.push(format!(
+        "• Всего подписчиков на группы: <b>{total_users}</b> (Личных: {total_personal}, Бесед/чатов: {total_chats})."
+    ));
+    lines.push("───────────────────────────".into());
+    lines.push("<b>Список групп:</b>".into());
+    for (index, row) in rows.iter().enumerate() {
+        let chat_info = if row.chat_count > 0 {
+            format!(
+                ", Бесед: {} [TG: {}, VK: {}]",
+                row.chat_count, row.tg_chat_count, row.vk_chat_count
+            )
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "{}. <b>{}</b> — <b>{}</b> подп. (Личных: {}{chat_info}).",
+            index + 1,
+            crate::format::escape_html(&row.group_name),
+            row.users_count,
+            row.personal_count
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn format_admin_panel() -> String {
@@ -928,6 +1930,11 @@ pub fn admin_monitor_keyboard() -> Value {
                 {"text": "Ошибки за день", "callback_data": "admin:daily_errors"}
             ],
             [
+                {"text": "Последнее изменение", "callback_data": "admin:last_change"},
+                {"text": "Информация по группам", "callback_data": "admin:group_info"}
+            ],
+            [
+                {"text": "Статистика по курсам", "callback_data": "admin:course_stats"},
                 {"text": "Статистика Mini App", "callback_data": "admin:miniapp_stats"}
             ],
             [
@@ -961,6 +1968,18 @@ pub fn admin_counters_keyboard() -> Value {
                 {"text": "Ручной подсчёт", "callback_data": "admin:counter_sync"}
             ],
             [
+                {"text": "Добавить пару", "callback_data": "admin:lesson_add"},
+                {"text": "Изменить пару", "callback_data": "admin:lesson_edit"}
+            ],
+            [
+                {"text": "Удалить пару", "callback_data": "admin:lesson_delete_one"},
+                {"text": "Удалить пары", "callback_data": "admin:lesson_delete"}
+            ],
+            [
+                {"text": "Импорт пар из JSON", "callback_data": "admin:import_lessons"},
+                {"text": "Скачать пары", "callback_data": "admin:download_counters"}
+            ],
+            [
                 {"text": "« Назад в меню", "callback_data": "admin:back"}
             ]
         ]
@@ -975,6 +1994,9 @@ pub fn admin_people_keyboard() -> Value {
                 {"text": "Разослать", "callback_data": "admin:broadcast"}
             ],
             [
+                {"text": "Тестовая рассылка", "callback_data": "admin:test"}
+            ],
+            [
                 {"text": "« Назад в меню", "callback_data": "admin:back"}
             ]
         ]
@@ -984,6 +2006,9 @@ pub fn admin_people_keyboard() -> Value {
 pub fn admin_service_keyboard() -> Value {
     json!({
         "inline_keyboard": [
+            [
+                {"text": "Скачать БД", "callback_data": "admin:download_db"}
+            ],
             [
                 {"text": "Очистить БД", "callback_data": "admin:cleandb"}
             ],
@@ -1147,6 +2172,25 @@ mod tests {
     }
     use super::*;
     use crate::telegram_engine::{EngineContext, HandleOutcome, TelegramEngine};
+
+    fn send_callback(
+        db: &mut rusqlite::Connection,
+        engine: &mut TelegramEngine,
+        context: &EngineContext<'_>,
+        id: i64,
+        data: &str,
+    ) -> HandleOutcome {
+        let update = json!({
+            "update_id": id,
+            "callback_query": {
+                "id": format!("cb{id}"),
+                "from": {"id": 999},
+                "message": {"message_id": 1, "chat": {"id": 999}},
+                "data": data
+            }
+        });
+        engine.handle(db, &update, context).unwrap()
+    }
 
     #[test]
     fn admin_command_and_panel_access() {
@@ -1396,6 +2440,130 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(queued.payload_json.contains("поставлен в очередь"));
+    }
+
+    #[test]
+    fn lesson_add_flow_saves_config_and_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let counters = dir.path().join("lesson_counters.json");
+        std::fs::write(&counters, r#"{"groups":[]}"#).unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_telegram_ids = vec![999];
+        settings.lesson_counters_path = counters.clone();
+        let groups =
+            crate::group_catalog::GroupCatalog::new(vec![crate::group_catalog::GroupInfo {
+                department_id: 1,
+                department_code: "ИТ".into(),
+                department_name: "Отделение".into(),
+                group_name: "ИСП-25-1".into(),
+                schedule_id: Some(600),
+                url: String::new(),
+            }]);
+        let search = crate::search::SearchCatalog::default();
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let context = EngineContext {
+            settings: &settings,
+            groups: &groups,
+            search: &search,
+            group_snapshots: &[],
+            now,
+            timestamp: 100.0,
+        };
+        let mut engine = TelegramEngine::default();
+        assert!(
+            groups.find("ИСП-25-1").is_some(),
+            "каталог не находит группу"
+        );
+        let mut next_id = 910;
+        assert!(matches!(
+            send_callback(&mut db, &mut engine, &context, 901, "admin:lesson_add"),
+            HandleOutcome::Handled
+        ));
+        for text in ["ИСП-25-1", "Литература", "Волошина Н. В.", "10", "62"]
+        {
+            next_id += 1;
+            let update = json!({
+                "update_id": next_id,
+                "message": {
+                    "message_id": 2,
+                    "chat": {"id": 999, "type": "private"},
+                    "from": {"id": 999, "first_name": "Админ"},
+                    "text": text
+                }
+            });
+            assert!(matches!(
+                engine.handle(&mut db, &update, &context).unwrap(),
+                HandleOutcome::Handled
+            ));
+        }
+        assert!(matches!(
+            send_callback(&mut db, &mut engine, &context, 950, "admin:lesson_confirm"),
+            HandleOutcome::Handled
+        ));
+        let data = crate::lesson_counters::read_config(&counters).unwrap();
+        assert_eq!(data["groups"][0]["schedule_id"], 600);
+        assert_eq!(data["groups"][0]["subjects"][0]["passed"], 10);
+        let passed: i64 = db
+            .query_row(
+                "SELECT passed_count FROM lesson_counters WHERE schedule_id=600",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(passed, 10);
+    }
+
+    #[test]
+    fn import_lessons_flow_merges_into_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let counters = dir.path().join("lesson_counters.json");
+        std::fs::write(&counters, r#"{"groups":[]}"#).unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_telegram_ids = vec![999];
+        settings.lesson_counters_path = counters.clone();
+        let groups =
+            crate::group_catalog::GroupCatalog::new(vec![crate::group_catalog::GroupInfo {
+                department_id: 1,
+                department_code: "ИТ".into(),
+                department_name: "Отделение".into(),
+                group_name: "ИСП-25-1".into(),
+                schedule_id: Some(600),
+                url: String::new(),
+            }]);
+        let search = crate::search::SearchCatalog::default();
+        let context = EngineContext {
+            settings: &settings,
+            groups: &groups,
+            search: &search,
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = TelegramEngine::default();
+        let start = json!({"update_id":950,"callback_query":{"id":"c1","from":{"id":999},"message":{"message_id":1,"chat":{"id":999}},"data":"admin:import_lessons"}});
+        engine.handle(&mut db, &start, &context).unwrap();
+        let payload = r#"{"groups":[{"group_name":"ИСП-25-1","subjects":[{"subject":"Литература","teacher":"Волошина Н. В.","passed":10,"total":62}]}]}"#;
+        let text = json!({"update_id":951,"message":{"message_id":2,"chat":{"id":999,"type":"private"},"from":{"id":999,"first_name":"Админ"},"text":payload}});
+        let actions = engine.handle(&mut db, &text, &context).unwrap();
+        assert!(matches!(actions, HandleOutcome::Handled));
+        let confirm = json!({"update_id":952,"callback_query":{"id":"c2","from":{"id":999},"message":{"message_id":3,"chat":{"id":999}},"data":"admin:import_lessons_confirm"}});
+        engine.handle(&mut db, &confirm, &context).unwrap();
+        let data = crate::lesson_counters::read_config(&counters).unwrap();
+        assert_eq!(data["groups"][0]["schedule_id"], 600);
+        assert_eq!(
+            data["groups"][0]["subjects"][0]["teacher"],
+            "Волошина Н. В."
+        );
     }
 
     #[test]

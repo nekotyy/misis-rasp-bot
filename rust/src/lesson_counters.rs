@@ -1,4 +1,4 @@
-﻿//! Счётчики пар. JSON-файл — источник отображения (как в Python), таблица
+//! Счётчики пар. JSON-файл — источник отображения (как в Python), таблица
 //! `lesson_counters` — снимок для поиска и расписания преподавателя, а
 //! `daily_lesson_counter_logs` не даёт учесть один день дважды.
 
@@ -69,6 +69,10 @@ pub fn read_config(path: &Path) -> Result<Value, ConfigReadError> {
             }
         ))),
     }
+}
+
+pub fn save_config(path: &Path, data: &Value) -> Result<(), String> {
+    atomic_write(path, data)
 }
 
 fn atomic_write(path: &Path, data: &Value) -> Result<(), String> {
