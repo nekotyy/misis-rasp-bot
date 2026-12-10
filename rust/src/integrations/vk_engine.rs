@@ -26,6 +26,10 @@ pub struct VkEngine {
     pub users_page: HashMap<i64, usize>,
     pub user_search: HashMap<i64, (String, usize)>,
     pub awaiting_user_search: HashSet<i64>,
+    pub recent: HashMap<i64, std::collections::VecDeque<String>>,
+    pub owner_target: Option<i64>,
+    pub awaiting_owner_reply: bool,
+    pub admin_target_id: Option<i64>,
 }
 
 impl VkEngine {
@@ -97,10 +101,77 @@ impl VkEngine {
         });
         user.last_seen_at = now.into();
         let is_admin = user.is_admin || context.settings.admin_vk_id == Some(actor_id);
+        self.admin_target_id = context.settings.admin_vk_id;
         if is_admin {
             user.is_admin = true;
         }
         upsert_user(tx, &user, now)?;
+
+        // Контекст последних сообщений для пересылки владельцу.
+        if peer_id < VK_CHAT_PEER_THRESHOLD && !is_admin {
+            let text_for_context = message.get("text").and_then(Value::as_str);
+            let attachment = vk_attachment_labels(message);
+            if text_for_context.is_some_and(|text| !text.trim().is_empty()) || attachment.is_some()
+            {
+                let preview = vk_message_preview(text_for_context, attachment.as_deref());
+                let bucket = self.recent.entry(actor_id).or_default();
+                if bucket.len() >= 5 {
+                    bucket.pop_front();
+                }
+                bucket.push_back(format!(
+                    "{} {}",
+                    chrono::Local::now().format("%H:%M"),
+                    preview
+                ));
+            }
+        }
+
+        // Ответ владельца пользователю после кнопки «Ответить».
+        if is_admin {
+            if self.awaiting_owner_reply {
+                let text = message
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if text.eq_ignore_ascii_case("/cancel") || text.eq_ignore_ascii_case("отмена")
+                {
+                    self.awaiting_owner_reply = false;
+                    return Ok(Some(vec![vk_send_message(
+                        peer_id,
+                        "Ответ пользователю отменён.",
+                        Some(vk_main_keyboard(user.subscription_key.is_some())),
+                    )]));
+                }
+                if !text.is_empty() && !text.starts_with('/') {
+                    self.awaiting_owner_reply = false;
+                    if let Some(target) = self.owner_target {
+                        return Ok(Some(vec![
+                            vk_send_message(
+                                target,
+                                &format!("Ответ от администратора:\n\n{text}"),
+                                None,
+                            ),
+                            vk_send_message(
+                                peer_id,
+                                &format!("Ответ отправлен пользователю {target}."),
+                                Some(vk_main_keyboard(user.subscription_key.is_some())),
+                            ),
+                        ]));
+                    }
+                }
+            }
+            if message.get("text").and_then(Value::as_str) == Some("Ответить")
+                && self.owner_target.is_some()
+            {
+                self.awaiting_owner_reply = true;
+                return Ok(Some(vec![vk_send_message(
+                    peer_id,
+                    "Напиши ответ пользователю одним сообщением или «Отмена».",
+                    None,
+                )]));
+            }
+        }
 
         // Обработка системного события добавления бота в беседу
         if let Some(action) = message.get("action") {
@@ -582,6 +653,7 @@ impl VkEngine {
             self.users_page.remove(&actor_id);
             self.user_search.remove(&actor_id);
             self.awaiting_user_search.remove(&actor_id);
+            self.awaiting_owner_reply = false;
             if user.subscription_key.is_none() {
                 self.awaiting_group.insert(actor_id);
                 return Ok(Some(vec![vk_send_message(peer_id, group_prompt(), None)]));
@@ -785,9 +857,89 @@ impl VkEngine {
         }
 
         // В личном чате: если не распознано, возвращаем меню или подсказку
+        let mut actions = Vec::new();
+        if peer_id < VK_CHAT_PEER_THRESHOLD && !is_admin {
+            actions = self.owner_forward_actions(peer_id, actor_id, message);
+        }
         let menu_text = format_vk_main_menu(&user);
-        let kb = vk_main_keyboard(user.subscription_key.is_some());
-        Ok(Some(vec![vk_send_message(peer_id, &menu_text, Some(kb))]))
+        let kb = vk_main_keyboard_for(&user);
+        actions.push(vk_send_message(peer_id, &menu_text, Some(kb)));
+        Ok(Some(actions))
+    }
+
+    fn owner_forward_actions(
+        &mut self,
+        peer_id: i64,
+        actor_id: i64,
+        message: &Value,
+    ) -> Vec<BotAction> {
+        let Some(admin_id) = self.admin_target_id else {
+            return Vec::new();
+        };
+        let text = message.get("text").and_then(Value::as_str);
+        let attachments = vk_attachment_labels(message);
+        let forwarded = message
+            .get("fwd_messages")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        let has_content = text.is_some_and(|value| !value.trim().is_empty())
+            || attachments.is_some()
+            || forwarded;
+        if !has_content {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        if let Some(cmid) = message
+            .get("conversation_message_id")
+            .and_then(Value::as_i64)
+        {
+            let forward = serde_json::json!({
+                "peer_id": peer_id,
+                "conversation_message_ids": [cmid],
+                "is_reply": false
+            })
+            .to_string();
+            actions.push(BotAction {
+                method: "messages.send".into(),
+                payload: serde_json::json!({
+                    "peer_id": admin_id,
+                    "message": " ",
+                    "forward": forward,
+                    "random_id": vk_random(&format!("owner-forward:{peer_id}:{cmid}"))
+                }),
+            });
+        }
+        let context_lines: Vec<String> = self
+            .recent
+            .get(&actor_id)
+            .map(|bucket| {
+                bucket
+                    .iter()
+                    .enumerate()
+                    .map(|(index, line)| format!("{}. {}", index + 1, line))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let context = if context_lines.is_empty() {
+            "нет предыдущих сообщений".to_string()
+        } else {
+            context_lines.join("\n")
+        };
+        let name = format!("Пользователь (ID: {actor_id})");
+        let text = format!(
+            "Новое сообщение пользователя\n\nОт: {name} (ID: {actor_id})\nВремя: {}\n\nПоследние сообщения:\n{context}\n\nНажми «Ответить», чтобы ответить пользователю.",
+            chrono::Local::now().format("%d.%m.%Y %H:%M:%S")
+        );
+        let keyboard = serde_json::json!({
+            "inline": true,
+            "buttons": [
+                [{"action": {"type": "text", "label": "Ответить"}}],
+                [{"action": {"type": "open_link", "label": "Посмотреть профиль", "link": format!("https://vk.com/id{actor_id}")}}]
+            ]
+        });
+        actions.push(vk_send_message(admin_id, &text, Some(keyboard)));
+        self.owner_target = Some(actor_id);
+        actions
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1698,6 +1850,64 @@ fn vk_users_keyboard(page: usize, total_pages: usize, search_results: bool) -> V
     crate::vk_engine::vk_text_keyboard_pub(&rows)
 }
 
+fn vk_attachment_labels(message: &Value) -> Option<String> {
+    let mut labels = Vec::new();
+    for attachment in message
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let kind = attachment
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("вложение");
+        labels.push(kind.to_string());
+    }
+    if message
+        .get("fwd_messages")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
+        labels.push("пересланное".into());
+    }
+    if labels.is_empty() {
+        None
+    } else {
+        Some(labels.join(", "))
+    }
+}
+
+fn vk_message_preview(text: Option<&str>, attachment: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
+        parts.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    if let Some(attachment) = attachment {
+        parts.push(attachment.to_string());
+    }
+    let preview = if parts.is_empty() {
+        "без текста".to_string()
+    } else {
+        parts.join(" ")
+    };
+    if preview.chars().count() > 160 {
+        let mut short: String = preview.chars().take(157).collect();
+        short = short.trim_end().to_string();
+        format!("{short}...")
+    } else {
+        preview
+    }
+}
+
+fn vk_random(value: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_le_bytes(bytes).abs().max(1)
+}
+
 fn resolve_vk_group(context: &EngineContext<'_>, text: &str) -> Option<(i64, String)> {
     if let Ok(schedule_id) = text.trim().parse::<i64>() {
         let name = context
@@ -2447,6 +2657,91 @@ mod tests {
         assert_eq!(data["groups"][0]["schedule_id"], 600);
         assert_eq!(data["groups"][0]["subjects"][0]["passed"], 0);
         assert_eq!(data["groups"][0]["subjects"][0]["total"], 62);
+    }
+
+    #[test]
+    fn vk_unhandled_message_is_forwarded_and_owner_can_reply() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        crate::admin_tasks::ensure_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO users(platform,user_id,subscription_type,subscription_key,subscription_title,group_name,schedule_id,created_at,last_seen_at) VALUES ('vk',555,'group','group:1','ИСП-25-1','ИСП-25-1',1,'now','now')",
+            [],
+        )
+        .unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_vk_id = Some(777);
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = VkEngine::default();
+        fn say(
+            db: &mut rusqlite::Connection,
+            engine: &mut VkEngine,
+            context: &EngineContext<'_>,
+            peer: i64,
+            text: &str,
+        ) -> Vec<BotAction> {
+            let update = json!({
+                "type": "message_new",
+                "object": {"message": {"peer_id": peer, "from_id": peer, "conversation_message_id": 9, "text": text}}
+            });
+            let tx = db.transaction().unwrap();
+            let actions = engine
+                .handle(&tx, &update, context, "2026-11-09T12:00:00")
+                .unwrap()
+                .unwrap();
+            tx.commit().unwrap();
+            actions
+        }
+        let forwarded = say(
+            &mut db,
+            &mut engine,
+            &context,
+            555,
+            "А где проходит физкультура?",
+        );
+        assert!(forwarded
+            .iter()
+            .any(|action| action.method == "messages.send"
+                && action.payload.get("forward").is_some()));
+        let notification = forwarded
+            .iter()
+            .find(|action| {
+                action.payload["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Новое сообщение пользователя"))
+            })
+            .expect("нет уведомления");
+        assert!(notification.payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ответить"));
+        assert_eq!(engine.owner_target, Some(555));
+        let ask = say(&mut db, &mut engine, &context, 777, "Ответить");
+        assert!(ask[0].payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("Напиши ответ"));
+        let reply = say(
+            &mut db,
+            &mut engine,
+            &context,
+            777,
+            "Физкультура в спортзале.",
+        );
+        assert!(reply.iter().any(|action| action.payload["peer_id"] == 555));
+        assert!(reply.iter().any(|action| action.payload["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("Ответ отправлен"))));
     }
 
     #[test]
