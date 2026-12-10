@@ -10,9 +10,8 @@ use tokio::sync::{watch, Mutex};
 
 use crate::{config::Settings, group_catalog, parser::ScheduleParser, search};
 
-/// Python обновляет полный каталог групп раз в 90 дней, а недоступные
-/// отделения домётывает каждые 30 минут.
-pub const GROUP_REFRESH: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+/// Python обновляет недоступные отделения каждые 30 минут; частота полного
+/// обновления каталога задаётся `GROUP_CATALOG_REFRESH_DAYS`.
 pub const DEPARTMENT_RETRY: Duration = Duration::from_secs(30 * 60);
 
 fn now_text() -> String {
@@ -102,8 +101,10 @@ pub async fn run(
         tokio::time::Instant::now() + DEPARTMENT_RETRY,
         DEPARTMENT_RETRY,
     );
+    let refresh_period =
+        Duration::from_secs((settings.group_catalog_refresh_days.max(1) as u64) * 24 * 60 * 60);
     let mut refresh =
-        tokio::time::interval_at(tokio::time::Instant::now() + GROUP_REFRESH, GROUP_REFRESH);
+        tokio::time::interval_at(tokio::time::Instant::now() + refresh_period, refresh_period);
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -146,7 +147,8 @@ mod tests {
 
     #[test]
     fn periods_match_python_schedule() {
-        assert_eq!(GROUP_REFRESH.as_secs(), 90 * 24 * 60 * 60);
+        let settings = Settings::from_map(&Default::default()).unwrap();
+        assert_eq!(settings.group_catalog_refresh_days, 90);
         assert_eq!(DEPARTMENT_RETRY.as_secs(), 30 * 60);
     }
 

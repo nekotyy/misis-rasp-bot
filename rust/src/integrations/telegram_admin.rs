@@ -667,10 +667,11 @@ impl AdminFlow {
                 )]);
             }
 
+            let telegram_text = crate::format::escape_html(&draft.text);
             let broadcast = Broadcast {
                 event_id: &format!("broadcast-{}", context.timestamp as u64),
                 plain: &draft.text,
-                telegram: Some(&draft.text),
+                telegram: Some(&telegram_text),
                 vk: Some(&draft.text),
                 campaign: "admin_broadcast",
                 target_platform: &draft.target_platform,

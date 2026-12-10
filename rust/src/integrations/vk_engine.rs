@@ -15,6 +15,8 @@ pub struct VkEngine {
     pub awaiting_feedback: HashMap<i64, String>,
     pub awaiting_admin_json_import: HashSet<i64>,
     pub admin_json_drafts: HashMap<i64, crate::json_import::ImportResult>,
+    pub awaiting_broadcast: HashSet<i64>,
+    pub broadcast_drafts: HashMap<i64, crate::telegram_admin::BroadcastDraft>,
 }
 
 impl VkEngine {
@@ -376,9 +378,129 @@ impl VkEngine {
         }
 
         if normalized == "разослать" && is_admin {
-            let text = "Рассылка из VK ещё не перенесена. Пока используй Telegram-админку.";
-            let kb = vk_admin_people_keyboard();
-            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+            self.awaiting_admin_json_import.remove(&actor_id);
+            self.admin_json_drafts.remove(&actor_id);
+            self.awaiting_broadcast.insert(actor_id);
+            self.broadcast_drafts.remove(&actor_id);
+            let text = "Массовая рассылка\n───────────────────────────\nОтправьте текст сообщения для рассылки одним сообщением.\nПосле отправки текста откроется окно настройки параметров и предпросмотра.\n\nДля отмены используйте кнопку «Отменить».";
+            return Ok(Some(vec![vk_send_message(
+                peer_id,
+                text,
+                Some(vk_simple_keyboard(&[&["Отменить"]])),
+            )]));
+        }
+
+        if self.awaiting_broadcast.contains(&actor_id) {
+            if normalized == "отменить" {
+                self.awaiting_broadcast.remove(&actor_id);
+                self.broadcast_drafts.remove(&actor_id);
+                let text =
+                    "<b>Пользователи и рассылки</b>\n\nПоиск пользователей и рассылки сообщений.";
+                let kb = vk_admin_people_keyboard();
+                return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+            }
+            if !text.is_empty() && !text.starts_with('/') {
+                self.awaiting_broadcast.remove(&actor_id);
+                let draft = self.broadcast_drafts.entry(actor_id).or_default();
+                draft.text = text.clone();
+                let preview = format_vk_broadcast_preview(
+                    &draft.text,
+                    &draft.target_platform,
+                    &draft.target_audience,
+                );
+                let kb = vk_broadcast_keyboard(&draft.target_platform, &draft.target_audience);
+                return Ok(Some(vec![vk_send_message(peer_id, &preview, Some(kb))]));
+            }
+        }
+
+        if is_admin && self.broadcast_drafts.contains_key(&actor_id) {
+            let platform = match normalized.as_str() {
+                "платформа: везде" | "платформа: [x] везде" => {
+                    Some("all")
+                }
+                "платформа: в тг" | "платформа: [x] в тг" => {
+                    Some("telegram")
+                }
+                "платформа: в вк" | "платформа: [x] в вк" => Some("vk"),
+                _ => None,
+            };
+            let audience = match normalized.as_str() {
+                "кому: всем" | "кому: [x] всем" | "всем" => Some("all"),
+                "кому: студентам" | "кому: [x] студентам" | "студентам" => {
+                    Some("students")
+                }
+                "кому: преподавателям" | "кому: [x] преподавателям" | "преподавателям" => {
+                    Some("teachers")
+                }
+                _ => None,
+            };
+            if platform.is_some() || audience.is_some() {
+                let draft = self.broadcast_drafts.get_mut(&actor_id).unwrap();
+                if let Some(platform) = platform {
+                    draft.target_platform = platform.into();
+                }
+                if let Some(audience) = audience {
+                    draft.target_audience = audience.into();
+                }
+                let draft = draft.clone();
+                let preview = format_vk_broadcast_preview(
+                    &draft.text,
+                    &draft.target_platform,
+                    &draft.target_audience,
+                );
+                let kb = vk_broadcast_keyboard(&draft.target_platform, &draft.target_audience);
+                return Ok(Some(vec![vk_send_message(peer_id, &preview, Some(kb))]));
+            }
+            if normalized == "отменить" {
+                self.broadcast_drafts.remove(&actor_id);
+                let text =
+                    "<b>Пользователи и рассылки</b>\n\nПоиск пользователей и рассылки сообщений.";
+                let kb = vk_admin_people_keyboard();
+                return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+            }
+            if matches!(
+                normalized.as_str(),
+                "подтвердить" | "подтвердить рассылку" | "отправить" | "отправить везде"
+            ) {
+                let Some(draft) = self.broadcast_drafts.remove(&actor_id) else {
+                    return Ok(Some(vec![vk_send_message(
+                        peer_id,
+                        "Сначала пришли текст рассылки.",
+                        None,
+                    )]));
+                };
+                if draft.text.trim().is_empty() {
+                    return Ok(Some(vec![vk_send_message(
+                        peer_id,
+                        "Сначала пришли текст рассылки.",
+                        None,
+                    )]));
+                }
+                let telegram_text = crate::format::escape_html(&draft.text);
+                let broadcast = crate::notification::Broadcast {
+                    event_id: &format!("vk-broadcast-{}", context.timestamp as u64),
+                    plain: &draft.text,
+                    telegram: Some(&telegram_text),
+                    vk: Some(&draft.text),
+                    campaign: "admin_broadcast",
+                    target_platform: &draft.target_platform,
+                    audience: &draft.target_audience,
+                    schedule_id: None,
+                    subscription_key: None,
+                    subgroup: None,
+                };
+                let count = crate::notification::enqueue_broadcast_in_transaction(
+                    tx,
+                    &broadcast,
+                    context.timestamp,
+                )?;
+                let text = format!(
+                    "Рассылка запущена.\n\nПоставлено в очередь сообщений: {count}.\nПлатформа: {}.\nАудитория: {}.",
+                    draft.target_platform, draft.target_audience
+                );
+                let kb = vk_admin_people_keyboard();
+                return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
+            }
         }
 
         if normalized == "служебное" && is_admin {
@@ -854,6 +976,72 @@ pub fn vk_event_answer(
     }
 }
 
+fn format_vk_broadcast_preview(text: &str, plat: &str, aud: &str) -> String {
+    let platform = match plat {
+        "telegram" => "Telegram",
+        "vk" => "ВКонтакте",
+        _ => "Глобально (везде)",
+    };
+    let audience = match aud {
+        "students" => "Студентам",
+        "teachers" => "Преподавателям",
+        _ => "Всем пользователям",
+    };
+    [
+        "Предпросмотр рассылки".to_string(),
+        "───────────────────────────".to_string(),
+        "Параметры отправки:".to_string(),
+        format!("• Платформа: {platform}."),
+        format!("• Аудитория: {audience}."),
+        "───────────────────────────".to_string(),
+        "Текст сообщения:".to_string(),
+        text.to_string(),
+    ]
+    .join("\n")
+}
+
+fn vk_broadcast_keyboard(plat: &str, aud: &str) -> Value {
+    let mark = |active: bool, label: &str| {
+        if active {
+            format!("[x] {label}")
+        } else {
+            label.to_string()
+        }
+    };
+    let rows: Vec<Vec<String>> = vec![
+        vec![
+            format!("Платформа: {}", mark(plat == "all", "Везде")),
+            format!("Платформа: {}", mark(plat == "telegram", "В ТГ")),
+            format!("Платформа: {}", mark(plat == "vk", "В ВК")),
+        ],
+        vec![
+            format!("Кому: {}", mark(aud == "all", "Всем")),
+            format!("Кому: {}", mark(aud == "students", "Студентам")),
+            format!("Кому: {}", mark(aud == "teachers", "Преподавателям")),
+        ],
+        vec!["Подтвердить рассылку".to_string()],
+        vec!["Отменить".to_string()],
+    ];
+    let buttons: Vec<Vec<Value>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|label| {
+                    let color = if label.contains("Подтвердить") {
+                        "positive"
+                    } else if label == "Отменить" {
+                        "negative"
+                    } else {
+                        "secondary"
+                    };
+                    json!({"action": {"type": "text", "label": label}, "color": color})
+                })
+                .collect()
+        })
+        .collect();
+    json!({"one_time": false, "inline": false, "buttons": buttons})
+}
+
 pub fn vk_simple_keyboard(rows: &[&[&str]]) -> Value {
     let buttons: Vec<Vec<Value>> = rows
         .iter()
@@ -1260,6 +1448,62 @@ mod tests {
     fn vk_messages_never_contain_html_markup() {
         let action = vk_send_message(1, "<b>Привет</b> &amp; <i>пока</i>", None);
         assert_eq!(action.payload["message"], "Привет & пока");
+    }
+
+    #[test]
+    fn vk_admin_broadcast_flow_enqueues_recipients() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        db.execute(
+            "INSERT INTO users(platform,user_id,subscription_type,subscription_key,subscription_title,group_name,schedule_id,homework_notifications_enabled,delivery_disabled_auto,created_at,last_seen_at) VALUES
+             ('vk',555,'group','group:1','ИСП-25-1','ИСП-25-1',1,1,0,'2026-11-01T00:00:00','2026-11-01T00:00:00')",
+            [],
+        )
+        .unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_vk_id = Some(777);
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = VkEngine::default();
+        let mut say = |text: &str| {
+            let update = json!({
+                "type": "message_new",
+                "object": {"message": {"peer_id": 777, "from_id": 777, "text": text}}
+            });
+            let tx = db.transaction().unwrap();
+            let actions = engine
+                .handle(&tx, &update, &context, "2026-11-09T12:00:00")
+                .unwrap()
+                .unwrap();
+            tx.commit().unwrap();
+            actions[0].payload["message"].as_str().unwrap().to_string()
+        };
+        assert!(say("Разослать").contains("Массовая рассылка"));
+        assert!(say("Внимание: изменения в расписании").contains("Предпросмотр рассылки"));
+        assert!(say("Платформа: В ВК").contains("ВКонтакте"));
+        let done = say("Подтвердить рассылку");
+        // В базе уже есть сам администратор (он писал боту) и тестовый подписчик.
+        assert!(
+            done.contains("Поставлено в очередь сообщений: 2"),
+            "получено: {done}"
+        );
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM delivery_outbox WHERE platform='vk'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]
