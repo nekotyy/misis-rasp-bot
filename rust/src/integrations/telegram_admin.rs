@@ -1510,7 +1510,7 @@ fn resolve_lesson_group(context: &EngineContext<'_>, text: &str) -> Option<(i64,
     Some((group.schedule_id?, group.group_name.clone()))
 }
 
-fn lesson_prompt(step: &str, draft: Option<&Value>, error: Option<&str>) -> String {
+pub(crate) fn lesson_prompt(step: &str, draft: Option<&Value>, error: Option<&str>) -> String {
     let header = match draft
         .and_then(|draft| draft.get("mode"))
         .and_then(Value::as_str)
@@ -1551,7 +1551,7 @@ fn lesson_prompt(step: &str, draft: Option<&Value>, error: Option<&str>) -> Stri
     lines.join("\n")
 }
 
-fn lesson_preview(draft: &Value) -> String {
+pub(crate) fn lesson_preview(draft: &Value) -> String {
     let value = |key: &str| {
         draft
             .get(key)
@@ -1615,7 +1615,11 @@ fn lesson_force_keyboard() -> Value {
     ]})
 }
 
-fn lesson_delete_prompt(step: &str, draft: Option<&Value>, error: Option<&str>) -> String {
+pub(crate) fn lesson_delete_prompt(
+    step: &str,
+    draft: Option<&Value>,
+    error: Option<&str>,
+) -> String {
     let prompt = match step {
         "group" => "Шаг 1/2. Укажите группу или schedule_id.",
         "confirm" => "Шаг 2/2. Подтвердите удаление всех пар у выбранной группы.",
@@ -1656,7 +1660,11 @@ fn lesson_delete_confirm_keyboard() -> Value {
     ]})
 }
 
-fn lesson_delete_one_prompt(step: &str, draft: Option<&Value>, error: Option<&str>) -> String {
+pub(crate) fn lesson_delete_one_prompt(
+    step: &str,
+    draft: Option<&Value>,
+    error: Option<&str>,
+) -> String {
     let prompt = match step {
         "group" => "Шаг 1/4. Укажите группу или schedule_id.",
         "subject" => "Шаг 2/4. Укажите дисциплину.",
