@@ -17,6 +17,7 @@ pub struct VkEngine {
     pub admin_json_drafts: HashMap<i64, crate::json_import::ImportResult>,
     pub awaiting_broadcast: HashSet<i64>,
     pub broadcast_drafts: HashMap<i64, crate::telegram_admin::BroadcastDraft>,
+    pub settings: crate::vk_settings::VkSettingsFlow,
 }
 
 impl VkEngine {
@@ -519,22 +520,37 @@ impl VkEngine {
             return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
         }
 
-        if matches!(
-            normalized.as_str(),
-            "перепарсить" | "сохранить эталон" | "ручной подсчёт"
-        ) && is_admin
+        if matches!(normalized.as_str(), "перепарсить" | "сохранить эталон") && is_admin
         {
             let kind = match normalized.as_str() {
                 "перепарсить" => "refresh",
-                "сохранить эталон" => "baseline",
-                _ => "counter_sync",
+                _ => "baseline",
             };
             crate::admin_tasks::enqueue(tx, kind, "vk", &peer_id.to_string(), context.timestamp)?;
             let text = "Задача поставлена в очередь. Пришлю отчёт после выполнения.";
-            let kb = match kind {
-                "refresh" | "baseline" => vk_admin_schedule_keyboard(),
-                _ => vk_admin_counters_keyboard(),
+            let kb = vk_admin_schedule_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
+        if normalized == "ручной подсчёт" && is_admin {
+            let text = "Ручной подсчёт пар\n\nСчитает пары выбранного дня по расписанию для всех групп — так же, как автоподсчёт в 23:20. Уже учтённые группы пропускаются, ничего не задвоится.";
+            let kb = vk_counter_sync_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
+        if matches!(
+            normalized.as_str(),
+            "подсчёт за сегодня" | "подсчёт за вчера"
+        ) && is_admin
+        {
+            let kind = if normalized == "подсчёт за сегодня" {
+                "counter_sync:today"
+            } else {
+                "counter_sync:yesterday"
             };
+            crate::admin_tasks::enqueue(tx, kind, "vk", &peer_id.to_string(), context.timestamp)?;
+            let text = "Задача поставлена в очередь. Пришлю отчёт после выполнения.";
+            let kb = vk_admin_counters_keyboard();
             return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
         }
 
@@ -542,13 +558,13 @@ impl VkEngine {
         if matches!(normalized.as_str(), "/start" | "start" | "начать" | "меню") {
             self.awaiting_group.remove(&actor_id);
             self.awaiting_feedback.remove(&actor_id);
+            self.settings.reset_user(actor_id);
             if user.subscription_key.is_none() {
                 self.awaiting_group.insert(actor_id);
-                let prompt = "Привет! Я бот расписания колледжа и университета МИСИС.\n\nУкажи свою учебную группу (например: ИСП-25-1):";
-                return Ok(Some(vec![vk_send_message(peer_id, prompt, None)]));
+                return Ok(Some(vec![vk_send_message(peer_id, group_prompt(), None)]));
             } else {
                 let menu_text = format_vk_main_menu(&user);
-                let kb = vk_main_keyboard(user.subscription_key.is_some());
+                let kb = vk_main_keyboard_for(&user);
                 return Ok(Some(vec![vk_send_message(peer_id, &menu_text, Some(kb))]));
             }
         }
@@ -576,6 +592,25 @@ impl VkEngine {
                 );
                 return Ok(Some(vec![vk_send_message(peer_id, &not_found, None)]));
             }
+        }
+
+        // 2b. Настройки, справка, обращения, персонализация, кабинет, подгруппа.
+        if let Some(actions) = self.settings.handle(tx, update, &user, context, now)? {
+            return Ok(Some(actions));
+        }
+
+        if normalized == "назад в меню" {
+            self.settings.reset_user(actor_id);
+            let menu_text = format_vk_main_menu(&user);
+            let kb = vk_main_keyboard_for(&user);
+            return Ok(Some(vec![vk_send_message(peer_id, &menu_text, Some(kb))]));
+        }
+
+        if normalized == "отписаться от группы" {
+            crate::database::clear_user_subscription_in_transaction(tx, "vk", actor_id)?;
+            self.settings.reset_user(actor_id);
+            self.awaiting_group.insert(actor_id);
+            return Ok(Some(vec![vk_send_message(peer_id, group_prompt(), None)]));
         }
 
         let snapshot = if let (Some(key), Some(title)) = (
@@ -870,6 +905,31 @@ fn format_vk_settings(user: &UserRecord) -> String {
     )
 }
 
+fn group_prompt() -> &'static str {
+    "Укажи свою группу\n\nНапиши её как на сайте: например, ИСП-25-1 или ТЭ/ПТ-26д.\nНапример: ИСП-25-1\n\nРегистр не важен."
+}
+
+/// Главное меню с подгруппой для университетской группы — как в Python.
+pub fn vk_main_keyboard_for(user: &UserRecord) -> Value {
+    let mut keyboard = vk_main_keyboard(user.subscription_key.is_some());
+    if crate::subgroups::is_university_group(Some(user)) {
+        let label = match user.university_subgroup {
+            Some(number) => format!("Подгруппа: {number}"),
+            None => "Выбрать подгруппу".to_string(),
+        };
+        if let Some(buttons) = keyboard.get_mut("buttons").and_then(Value::as_array_mut) {
+            buttons.insert(
+                1,
+                json!([{
+                    "action": {"type": "text", "label": label},
+                    "color": "secondary"
+                }]),
+            );
+        }
+    }
+    keyboard
+}
+
 pub fn vk_main_keyboard(has_sub: bool) -> Value {
     if has_sub {
         json!({
@@ -1100,6 +1160,13 @@ pub fn vk_admin_counters_keyboard() -> Value {
     vk_simple_keyboard(&[&["Ручной подсчёт"], &["Назад в админку"]])
 }
 
+pub fn vk_counter_sync_keyboard() -> Value {
+    vk_simple_keyboard(&[
+        &["Подсчёт за сегодня", "Подсчёт за вчера"],
+        &["Назад в админку"],
+    ])
+}
+
 pub fn vk_admin_people_keyboard() -> Value {
     vk_simple_keyboard(&[&["Пользователи", "Разослать"], &["Назад в админку"]])
 }
@@ -1165,7 +1232,7 @@ mod tests {
         assert!(actions[0].payload["message"]
             .as_str()
             .unwrap()
-            .contains("Укажи свою учебную группу"));
+            .contains("Укажи свою группу"));
 
         // 2. Ввод группы
         let group_update = json!({

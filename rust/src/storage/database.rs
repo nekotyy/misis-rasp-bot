@@ -116,16 +116,30 @@ pub fn set_university_subgroup(
     subgroup: Option<i64>,
     now: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let changed =
+        set_university_subgroup_in_transaction(&tx, platform, user_id, schedule_id, subgroup, now)?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+pub fn set_university_subgroup_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    platform: &str,
+    user_id: i64,
+    schedule_id: i64,
+    subgroup: Option<i64>,
+    now: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
     if subgroup.is_some_and(|value| !(1..=99).contains(&value)) {
         return Err("Недопустимая подгруппа".into());
     }
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let changed = tx.execute("UPDATE users SET university_subgroup=? WHERE platform=? AND user_id=? AND subscription_type='group' AND schedule_id=? AND schedule_id<0",params![subgroup,platform,user_id,schedule_id])? != 0;
     if changed {
         let primary:Option<(String,i64)> = tx.query_row("SELECT i.account_id,s.id FROM account_identities AS i JOIN account_subscriptions AS s ON s.account_id=i.account_id AND s.is_primary=1 WHERE i.platform=? AND i.user_id=? LIMIT 1",params![platform,user_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((account, id)) = primary {
             crate::account::update_subscription(
-                &tx,
+                tx,
                 &account,
                 id,
                 None,
@@ -135,7 +149,6 @@ pub fn set_university_subgroup(
             )?;
         }
     }
-    tx.commit()?;
     Ok(changed)
 }
 
@@ -1056,6 +1069,169 @@ pub fn collect_admin_status(conn: &Connection) -> rusqlite::Result<AdminStatusSu
         },
     );
     Ok(summary)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LessonCounterRow {
+    pub id: i64,
+    pub schedule_id: Option<i64>,
+    pub subject: String,
+    pub teacher: String,
+    pub subject_norm: String,
+    pub teacher_norm: String,
+    pub passed_count: i64,
+    pub total_count: i64,
+}
+
+/// Снимок счётчиков для поиска и преподавателя. `passed_count` намеренно не
+/// перезаписывается из JSON: файл — источник отображения, а счётчик ведёт
+/// отдельный учёт в `lesson_counter_events`/JSON.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_lesson_counter_seed(
+    conn: &Connection,
+    schedule_id: Option<i64>,
+    subject: &str,
+    teacher: &str,
+    subject_norm: &str,
+    teacher_norm: &str,
+    passed_count: i64,
+    total_count: i64,
+    now: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO lesson_counters (schedule_id,subject,teacher,subject_norm,teacher_norm,passed_count,total_count,created_at,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(schedule_id,subject_norm,teacher_norm) DO UPDATE SET
+            subject=excluded.subject,
+            teacher=excluded.teacher,
+            total_count=excluded.total_count,
+            updated_at=excluded.updated_at",
+        rusqlite::params![
+            schedule_id,
+            subject,
+            teacher,
+            subject_norm,
+            teacher_norm,
+            passed_count.max(0),
+            total_count.max(0),
+            now,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_lesson_counters(
+    conn: &Connection,
+    schedule_id: Option<i64>,
+) -> rusqlite::Result<Vec<LessonCounterRow>> {
+    let mut rows = Vec::new();
+    let sql = "SELECT id,schedule_id,subject,teacher,subject_norm,teacher_norm,passed_count,total_count FROM lesson_counters";
+    let mut collect = |stmt: &mut rusqlite::Statement<'_>,
+                       params: &[&dyn rusqlite::ToSql]|
+     -> rusqlite::Result<()> {
+        let mapped = stmt.query_map(params, |row| {
+            Ok(LessonCounterRow {
+                id: row.get(0)?,
+                schedule_id: row.get(1)?,
+                subject: row.get(2)?,
+                teacher: row.get(3)?,
+                subject_norm: row.get(4)?,
+                teacher_norm: row.get(5)?,
+                passed_count: row.get(6)?,
+                total_count: row.get(7)?,
+            })
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+        Ok(())
+    };
+    if let Some(schedule_id) = schedule_id {
+        let mut stmt = conn.prepare(&format!(
+            "{sql} WHERE schedule_id=? ORDER BY subject COLLATE NOCASE, teacher COLLATE NOCASE"
+        ))?;
+        collect(&mut stmt, &[&schedule_id])?;
+    } else {
+        let mut stmt = conn.prepare(&format!(
+            "{sql} ORDER BY subject COLLATE NOCASE, teacher COLLATE NOCASE"
+        ))?;
+        collect(&mut stmt, &[])?;
+    }
+    Ok(rows)
+}
+
+pub fn delete_lesson_counters_not_in(
+    conn: &Connection,
+    keys: &[(Option<i64>, String, String)],
+) -> rusqlite::Result<usize> {
+    let existing = list_lesson_counters(conn, None)?;
+    let mut deleted = 0;
+    for row in existing {
+        let key = (
+            row.schedule_id,
+            row.subject_norm.clone(),
+            row.teacher_norm.clone(),
+        );
+        if !keys.contains(&key) {
+            deleted += conn.execute("DELETE FROM lesson_counters WHERE id=?", [row.id])?;
+        }
+    }
+    Ok(deleted)
+}
+
+pub fn is_daily_counter_processed(
+    conn: &Connection,
+    target_date: &str,
+    group_name: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daily_lesson_counter_logs WHERE target_date_iso=? AND group_name=?)",
+        rusqlite::params![target_date, group_name],
+        |row| row.get(0),
+    )
+}
+
+pub fn mark_daily_counter_processed(
+    conn: &Connection,
+    target_date: &str,
+    group_name: &str,
+    now: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO daily_lesson_counter_logs (target_date_iso,group_name,processed_at) VALUES (?,?,?)",
+        rusqlite::params![target_date, group_name, now],
+    )?;
+    Ok(())
+}
+
+/// Группы без schedule_id (OCR-заглушки), для которых уже есть снимок.
+pub fn pending_group_sources(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_key, group_name FROM schedule_snapshots
+         WHERE id IN (
+            SELECT MAX(id) FROM schedule_snapshots
+            WHERE snapshot_type='current' AND source_type='group'
+              AND schedule_id IS NULL AND source_key IS NOT NULL
+            GROUP BY source_key
+         )",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+        ))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (key, name) = row?;
+        if let (Some(key), Some(name)) = (key, name) {
+            if !name.trim().is_empty() {
+                result.push((key, name));
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

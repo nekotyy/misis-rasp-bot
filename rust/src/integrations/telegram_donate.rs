@@ -252,13 +252,19 @@ impl DonateFlow {
 
             if data == "settings:lesson_counters" {
                 let text = if !context.settings.lesson_counters_enabled {
-                    "Сейчас данный функционал глобально выключен."
+                    "Сейчас данный функционал глобально выключен.".to_string()
                 } else if user.subscription_type.as_deref() != Some("group")
                     || user.schedule_id.is_none()
                 {
-                    "Счетчики пар доступны после выбора группы."
+                    "Счетчики пар доступны после выбора группы.".to_string()
                 } else {
-                    "Счетчики пар для выбранной группы."
+                    crate::lesson_counters::format_counters_text(
+                        &context.settings.lesson_counters_path,
+                        tx,
+                        user.schedule_id,
+                        user.group_name.as_deref(),
+                        true,
+                    )
                 };
                 let screen =
                     crate::telegram_ui::settings_screen(Some(user), &context.settings.miniapp_url);

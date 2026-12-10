@@ -234,6 +234,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Счётчики пар: JSON-конфиг переносится в таблицу-снимок для поиска.
+    if settings_arc.lesson_counters_enabled {
+        let db = db_mutex.lock().await;
+        if let Ok(groups) = misis_rasp_core::group_catalog::load_groups(&db) {
+            let catalog = misis_rasp_core::group_catalog::GroupCatalog::new(groups);
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+            match misis_rasp_core::lesson_counters::sync_config(
+                &settings_arc.lesson_counters_path,
+                &db,
+                &catalog,
+                &now,
+            ) {
+                Ok(deleted) if deleted > 0 => {
+                    println!("Счётчики пар: удалено записей вне конфига: {deleted}")
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("Не удалось синхронизировать конфиг счётчиков пар: {error}")
+                }
+            }
+        }
+    }
+
     // Справочники преподавателей и аудиторий заполняются один раз, затем
     // каталог групп обновляется раз в 90 дней и домётывает отделения каждые
     // 30 минут — расписание заданий как в Python.
@@ -462,6 +485,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             false,
                             "Ручной подсчёт пар ещё не перенесён в Rust.".to_string(),
                         ),
+                        kind if kind.starts_with("counter_sync:") => {
+                            let offset = if kind.ends_with(":yesterday") { -1 } else { 0 };
+                            let target = worker_scheduler.local_time(now).date()
+                                + chrono::Duration::days(offset);
+                            let mut db = worker_db.lock().await;
+                            let result = misis_rasp_core::lesson_counters::sync_for_date(
+                                &worker_scheduler.settings.lesson_counters_path,
+                                &mut db,
+                                &worker_scheduler.parser,
+                                target,
+                                worker_scheduler.local_time(now),
+                            )
+                            .await;
+                            let html = task.platform == "telegram";
+                            (
+                                true,
+                                misis_rasp_core::lesson_counters::format_sync_report(
+                                    &result, target, html,
+                                ),
+                            )
+                        }
                         other => (false, format!("Неизвестная задача: {other}")),
                     };
                     let timestamp = chrono::Utc::now().timestamp() as f64;
@@ -514,7 +558,89 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         });
     }
-    // 6. Веб-сервер axum (порт 8000 или из PORT)
+
+    // 6. Автоподсчёт пар: 23:20 и 23:50 за текущий день, 01:00 и 05:00 за
+    // вчера, только при включённых счётчиках — как в Python.
+    if settings_arc.lesson_counters_enabled {
+        let counter_db = db_mutex.clone();
+        let counter_settings = settings_arc.clone();
+        let counter_parser = parser.clone();
+        let counter_shutdown = shutdown_rx.clone();
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("Не удалось запустить runtime счётчиков пар: {error}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                const CRONS: [(&str, i64); 4] = [
+                    ("20 23 * * *", 0),
+                    ("50 23 * * *", 0),
+                    ("0 1 * * *", -1),
+                    ("0 5 * * *", -1),
+                ];
+                let tz: chrono_tz::Tz = match counter_settings.app_timezone.parse() {
+                    Ok(tz) => tz,
+                    Err(_) => return,
+                };
+                let patterns: Vec<(cron_parser::Schedule, i64)> = CRONS
+                    .iter()
+                    .filter_map(|(pattern, offset)| {
+                        cron_parser::Schedule::parse(pattern)
+                            .ok()
+                            .map(|p| (p, *offset))
+                    })
+                    .collect();
+                let mut shutdown = counter_shutdown;
+                loop {
+                    let local = chrono::Utc::now().with_timezone(&tz);
+                    let next = patterns
+                        .iter()
+                        .filter_map(|(pattern, offset)| {
+                            pattern
+                                .next_after(&local)
+                                .map(|time| (time.with_timezone(&chrono::Utc), *offset))
+                        })
+                        .min_by_key(|(time, _)| *time);
+                    let Some((when, offset)) = next else { break };
+                    let delay = (when - chrono::Utc::now())
+                        .to_std()
+                        .unwrap_or(std::time::Duration::ZERO);
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() { break; }
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    let now_local = chrono::Utc::now().with_timezone(&tz).naive_local();
+                    let target = now_local.date() + chrono::Duration::days(offset);
+                    let mut db = counter_db.lock().await;
+                    let result = misis_rasp_core::lesson_counters::sync_for_date(
+                        &counter_settings.lesson_counters_path,
+                        &mut db,
+                        &counter_parser,
+                        target,
+                        now_local,
+                    )
+                    .await;
+                    println!(
+                        "Автоподсчёт пар за {}: учтено {}, пропущено {}, ошибок {}",
+                        target,
+                        result.processed.len(),
+                        result.skipped_already_done.len(),
+                        result.failed.len()
+                    );
+                }
+            });
+        });
+    }
+
+    // 7. Веб-сервер axum (порт 8000 или из PORT)
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8000".into())
         .parse::<u16>()

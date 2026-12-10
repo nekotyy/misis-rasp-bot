@@ -59,6 +59,16 @@ pub fn is_university_group(user: Option<&crate::UserRecord>) -> bool {
             && user.schedule_id.is_some_and(|id| id < 0)
     })
 }
+pub fn available_subgroups(snapshot: &ScheduleSnapshot) -> Vec<u32> {
+    let mut numbers: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for day in &snapshot.days {
+        for lesson in &day.lessons {
+            numbers.extend(lesson_subgroups(&lesson.subject));
+        }
+    }
+    numbers.into_iter().collect()
+}
+
 pub fn personal_subgroup(user: Option<&crate::UserRecord>) -> Option<i64> {
     user.filter(|user| is_university_group(Some(user)))
         .and_then(|user| user.university_subgroup)

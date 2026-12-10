@@ -409,33 +409,35 @@ impl AdminFlow {
             ]);
         }
 
+        if action == "counter_sync" {
+            let text = "<b>Ручной подсчёт пар</b>\n\nСчитает пары выбранного дня по расписанию для всех групп — так же, как автоподсчёт в 23:20. Уже учтённые группы пропускаются, ничего не задвоится.";
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, text, Some(counter_sync_keyboard())),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
+
         if matches!(
             action,
-            "refresh"
-                | "baseline"
-                | "counter_sync"
-                | "counter_sync:today"
-                | "counter_sync:yesterday"
+            "refresh" | "baseline" | "counter_sync:today" | "counter_sync:yesterday"
         ) {
-            let kind = if action.starts_with("counter_sync") {
-                "counter_sync"
-            } else {
-                action
-            };
             crate::admin_tasks::enqueue(
                 tx,
-                kind,
+                action,
                 "telegram",
                 &chat_id.to_string(),
                 context.timestamp,
             )?;
-            let (title, done) = match kind {
+            let (title, done) = match action {
                 "refresh" => ("Перепарсинг поставлен в очередь", "Перепарсинг запущен"),
                 "baseline" => (
                     "Сохранение эталонов поставлено в очередь",
                     "Эталоны в работе",
                 ),
-                _ => ("Ручной подсчёт поставлен в очередь", "Подсчёт запущен"),
+                "counter_sync:today" | "counter_sync:yesterday" => {
+                    ("Ручной подсчёт поставлен в очередь", "Подсчёт запущен")
+                }
+                _ => ("Задача поставлена в очередь", "Задача в работе"),
             };
             let text = format!(
                 "<b>{title}</b>\n───────────────────────────\nПришлю отчёт после выполнения."
@@ -1006,6 +1008,20 @@ fn admin_daily_errors_keyboard() -> Value {
             [
                 {"text": "« Назад к статусу", "callback_data": "admin:status"},
                 {"text": "« Назад в меню", "callback_data": "admin:back"}
+            ]
+        ]
+    })
+}
+
+fn counter_sync_keyboard() -> Value {
+    json!({
+        "inline_keyboard": [
+            [
+                {"text": "Сегодня", "callback_data": "admin:counter_sync:today"},
+                {"text": "Вчера", "callback_data": "admin:counter_sync:yesterday"}
+            ],
+            [
+                {"text": "« Назад к счётчикам", "callback_data": "admin:sec:counters"}
             ]
         ]
     })
