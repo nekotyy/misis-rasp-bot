@@ -421,6 +421,15 @@ pub enum PollError {
     Transport(crate::notification::DeliveryFailure),
     Handler(Box<dyn std::error::Error>),
 }
+
+impl std::fmt::Debug for PollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(error) => write!(f, "Transport({error:?})"),
+            Self::Handler(error) => write!(f, "Handler({error})"),
+        }
+    }
+}
 pub enum PollOutcome {
     Processed(usize),
     Unsupported {
@@ -694,10 +703,20 @@ pub async fn process_poll_updates(
                 processed += 1;
             }
             HandleOutcome::Unsupported => {
-                return Ok(PollOutcome::Unsupported {
-                    processed,
-                    update_id: update.get("update_id").and_then(Value::as_i64),
-                })
+                // Python молча пропускает события без зарегистрированного
+                // обработчика. Подтверждаем такое событие, чтобы одно
+                // неизвестное сообщение не останавливало весь приём.
+                if !poll.acknowledge(&update) {
+                    return Ok(PollOutcome::Unsupported {
+                        processed,
+                        update_id: None,
+                    });
+                }
+                eprintln!(
+                    "Telegram: пропущено неподдержанное событие {:?}",
+                    update.get("update_id")
+                );
+                processed += 1;
             }
         }
     }

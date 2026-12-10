@@ -60,7 +60,7 @@ async fn network_wait_does_not_hold_database_and_event_is_saved_before_ack() {
 }
 
 #[tokio::test]
-async fn supervisor_stops_on_unhandled_event_without_advancing_offset() {
+async fn unknown_event_is_acknowledged_without_stopping_the_receiver() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -84,24 +84,12 @@ async fn supervisor_stops_on_unhandled_event_without_advancing_offset() {
     let settings = Settings::from_map(&Default::default()).unwrap();
     let mut poll = TelegramLongPoll::new(25);
     let mut engine = TelegramEngine::default();
-    let (_shutdown_tx, mut shutdown) = tokio::sync::watch::channel(false);
-    let reason = telegram_runtime::run_until_shutdown(
-        &mut poll,
-        &api,
-        &mut engine,
-        &db,
-        &settings,
-        None,
-        &mut shutdown,
-    )
-    .await;
-    assert_eq!(
-        reason,
-        telegram_runtime::RuntimeStop::Unsupported {
-            update_id: Some(21)
-        }
-    );
-    assert_eq!(poll.next_offset(), None);
+    let result = telegram_runtime::poll_once(&mut poll, &api, &mut engine, &db, &settings, None)
+        .await
+        .unwrap();
+    // Неизвестное событие подтверждается: иначе одно сообщение заморозило бы бота.
+    assert!(matches!(result, PollOutcome::Processed(1)));
+    assert_eq!(poll.next_offset(), Some(22));
     server.join().unwrap();
 }
 

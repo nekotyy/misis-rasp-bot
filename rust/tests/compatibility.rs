@@ -1410,12 +1410,10 @@ async fn telegram_poll_only_acknowledges_events_saved_in_outbox() {
     .await;
     assert!(matches!(
         result,
-        Ok(misis_rasp_core::telegram_engine::PollOutcome::Unsupported {
-            processed: 1,
-            update_id: Some(21)
-        })
+        Ok(misis_rasp_core::telegram_engine::PollOutcome::Processed(2))
     ));
-    assert_eq!(poll.next_offset(), Some(21));
+    // Неизвестное событие пропускается и подтверждается вместе с обработанным.
+    assert_eq!(poll.next_offset(), Some(22));
     assert!(misis_rasp_core::outbox::get(&db, "telegram-update:20:0")
         .unwrap()
         .is_some());

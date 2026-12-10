@@ -231,14 +231,9 @@ async fn fetched_telegram_batch_is_acknowledged_only_after_durable_handling() {
         updates,
     )
     .await;
-    assert!(matches!(
-        result,
-        Ok(PollOutcome::Unsupported {
-            processed: 1,
-            update_id: Some(21)
-        })
-    ));
-    assert_eq!(poll.next_offset(), Some(21));
+    assert!(matches!(result, Ok(PollOutcome::Processed(2))));
+    // Оба события подтверждены: известное обработано, неизвестное пропущено.
+    assert_eq!(poll.next_offset(), Some(22));
     assert!(misis_rasp_core::outbox::get(&db, "telegram-update:20:0")
         .unwrap()
         .is_some());
