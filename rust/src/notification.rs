@@ -372,6 +372,122 @@ impl ApiTransport {
             Err(DeliveryFailure::InvalidResponse)
         }
     }
+
+    /// Отправляет локальный документ в Telegram. Возвращает текст ошибки для
+    /// администратора: файл больше лимита, сеть или отказ API.
+    pub async fn send_telegram_document(
+        &self,
+        chat_id: i64,
+        path: &std::path::Path,
+        filename: &str,
+        caption: &str,
+    ) -> Result<(), String> {
+        const LIMIT: u64 = 49 * 1024 * 1024;
+        let size = std::fs::metadata(path)
+            .map_err(|error| format!("Файл недоступен: {error}"))?
+            .len();
+        if size > LIMIT {
+            return Err("Файл слишком большой для Telegram (больше 49 МБ).".into());
+        }
+        let bytes = std::fs::read(path).map_err(|error| format!("Файл недоступен: {error}"))?;
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("caption", caption.to_string())
+            .part("document", part);
+        let url = format!(
+            "{}/bot{}/sendDocument",
+            self.telegram_base, self.telegram_token
+        );
+        let response = self
+            .client
+            .post(url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|error| format!("Сеть: {error}"))?;
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("Ответ Telegram: {error}"))?;
+        telegram_response(&value)
+            .map(|_| ())
+            .map_err(|error| format!("Telegram: {error:?}"))
+    }
+
+    /// Загружает документ в сообщество ВК и отправляет его сообщением.
+    pub async fn send_vk_document(
+        &self,
+        peer_id: i64,
+        path: &std::path::Path,
+        filename: &str,
+        caption: &str,
+    ) -> Result<(), String> {
+        let upload = self
+            .send(
+                "vk",
+                "docs.getMessagesUploadServer",
+                &serde_json::json!({"peer_id": peer_id, "type": "doc"}),
+            )
+            .await
+            .map_err(|error| format!("VK upload server: {error:?}"))?;
+        let upload_url = upload
+            .get("upload_url")
+            .and_then(Value::as_str)
+            .ok_or("VK не выдал адрес загрузки")?;
+        let bytes = std::fs::read(path).map_err(|error| format!("Файл недоступен: {error}"))?;
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let uploaded: Value = self
+            .client
+            .post(upload_url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|error| format!("Сеть: {error}"))?
+            .json()
+            .await
+            .map_err(|error| format!("Ответ загрузки VK: {error}"))?;
+        let file = uploaded
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or("VK не вернул файл после загрузки")?;
+        let saved = self
+            .send(
+                "vk",
+                "docs.save",
+                &serde_json::json!({"file": file, "title": filename}),
+            )
+            .await
+            .map_err(|error| format!("VK docs.save: {error:?}"))?;
+        let document = saved
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(&saved);
+        let owner = document
+            .get("owner_id")
+            .and_then(Value::as_i64)
+            .ok_or("VK не вернул владельца документа")?;
+        let id = document
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or("VK не вернул идентификатор документа")?;
+        let digest = Sha256::digest(format!("{peer_id}:{filename}").as_bytes());
+        let random_id = i64::from_be_bytes(digest[..8].try_into().unwrap()) & 0x7fff_ffff;
+        self.send(
+            "vk",
+            "messages.send",
+            &serde_json::json!({
+                "peer_id": peer_id,
+                "message": caption,
+                "attachment": format!("doc{owner}_{id}"),
+                "random_id": random_id,
+            }),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("VK messages.send: {error:?}"))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

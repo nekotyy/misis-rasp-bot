@@ -481,6 +481,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Err(error) => (false, format!("Эталоны не сохранены: {error}")),
                             }
                         }
+                        "download_counters" | "download_db" => {
+                            let (path, filename) = if task.kind == "download_db" {
+                                (worker_scheduler.settings.database_path.clone(), "bot.db")
+                            } else {
+                                (
+                                    worker_scheduler.settings.lesson_counters_path.clone(),
+                                    "lesson_counters.json",
+                                )
+                            };
+                            let send_path = if task.kind == "download_db" {
+                                let target = path.with_extension("admin-export.db");
+                                let _ = std::fs::remove_file(&target);
+                                {
+                                    let db = worker_db.lock().await;
+                                    if db
+                                        .execute(
+                                            "VACUUM INTO ?",
+                                            [target.to_string_lossy().to_string()],
+                                        )
+                                        .is_err()
+                                    {
+                                        eprintln!("Не удалось подготовить копию базы для выгрузки");
+                                    }
+                                }
+                                target
+                            } else {
+                                path
+                            };
+                            let peer: i64 = task.chat_id.parse().unwrap_or(0);
+                            let result = if task.platform == "vk" {
+                                worker_scheduler
+                                    .transport
+                                    .send_vk_document(peer, &send_path, filename, "Выгрузка")
+                                    .await
+                            } else {
+                                worker_scheduler
+                                    .transport
+                                    .send_telegram_document(peer, &send_path, filename, "Выгрузка")
+                                    .await
+                            };
+                            if task.kind == "download_db" {
+                                let _ = std::fs::remove_file(&send_path);
+                            }
+                            match result {
+                                Ok(()) => (true, "Файл отправлен.".to_string()),
+                                Err(error) => {
+                                    (false, format!("Не удалось отправить файл: {error}"))
+                                }
+                            }
+                        }
                         "counter_sync" => (
                             false,
                             "Ручной подсчёт пар ещё не перенесён в Rust.".to_string(),

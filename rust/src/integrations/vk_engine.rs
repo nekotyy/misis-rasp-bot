@@ -510,6 +510,23 @@ impl VkEngine {
             return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
         }
 
+        if matches!(normalized.as_str(), "скачать бд" | "скачать пары") && is_admin
+        {
+            let kind = if normalized == "скачать бд" {
+                "download_db"
+            } else {
+                "download_counters"
+            };
+            crate::admin_tasks::enqueue(tx, kind, "vk", &peer_id.to_string(), context.timestamp)?;
+            let text = "Выгрузка поставлена в очередь. Пришлю файл отдельным сообщением.";
+            let kb = if kind == "download_db" {
+                vk_admin_service_keyboard()
+            } else {
+                vk_admin_counters_keyboard()
+            };
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
         if normalized == "очистить бд" && is_admin {
             let now_text = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
             let cleaned = crate::database::cleanup_database(tx, 14, &now_text)?;
@@ -1157,7 +1174,7 @@ pub fn vk_admin_monitor_keyboard() -> Value {
 }
 
 pub fn vk_admin_counters_keyboard() -> Value {
-    vk_simple_keyboard(&[&["Ручной подсчёт"], &["Назад в админку"]])
+    vk_simple_keyboard(&[&["Ручной подсчёт"], &["Скачать пары"], &["Назад в админку"]])
 }
 
 pub fn vk_counter_sync_keyboard() -> Value {
@@ -1172,7 +1189,7 @@ pub fn vk_admin_people_keyboard() -> Value {
 }
 
 pub fn vk_admin_service_keyboard() -> Value {
-    vk_simple_keyboard(&[&["Очистить БД"], &["Назад в админку"]])
+    vk_simple_keyboard(&[&["Скачать БД"], &["Очистить БД"], &["Назад в админку"]])
 }
 
 #[cfg(test)]

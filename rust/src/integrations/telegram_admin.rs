@@ -634,11 +634,18 @@ impl AdminFlow {
         }
 
         if matches!(action, "download_counters" | "download_db") {
-            return Ok(vec![answer_callback(
-                callback_id,
-                Some("Выгрузка файлов ещё не перенесена."),
-                true,
-            )]);
+            crate::admin_tasks::enqueue(
+                tx,
+                action,
+                "telegram",
+                &chat_id.to_string(),
+                context.timestamp,
+            )?;
+            let text = "<b>Выгрузка поставлена в очередь</b>\n───────────────────────────\nПришлю файл отдельным сообщением.";
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, text, Some(admin_back_keyboard())),
+                answer_callback(callback_id, Some("Выгрузка запущена"), false),
+            ]);
         }
 
         if action == "course_stats" {
