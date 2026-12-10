@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from src.config import Settings
 from src.db import Database
 from src.delivery_outbox import DeliveryOutbox
+from src.owner_context import clear_messages
 from src.subscription_utils import make_group_subscription
 from src.vk_bot import USER_ERROR_TEXT, build_vk_bot, strip_vk_bot_mention
 
@@ -82,6 +83,7 @@ class VkBotUxTests(unittest.IsolatedAsyncioTestCase):
             return {"response": None}
 
         self.bot.api.request = AsyncMock(side_effect=fake_request)
+        clear_messages("vk", USER_ID)
         self.handler = next(
             item.handler for item in self.bot.labeler.message_view.handlers if item.handler.__name__ == "all_messages_handler"
         )
@@ -112,6 +114,28 @@ class VkBotUxTests(unittest.IsolatedAsyncioTestCase):
         forwards = [params for params in self.sent() if params.get("forward_messages")]
         self.assertEqual(len(forwards), 2)
         self.assertTrue(all(params["peer_id"] == ADMIN_ID for params in forwards))
+
+        notifications = [
+            params for params in self.sent()
+            if params.get("peer_id") == ADMIN_ID and not params.get("forward_messages")
+        ]
+        self.assertEqual(len(notifications), 2)
+        self.assertIn("Последние сообщения", notifications[-1]["message"])
+        self.assertIn("Привет", notifications[-1]["message"])
+        keyboard = json.loads(notifications[-1]["keyboard"])
+        labels = [button["action"]["label"] for row in keyboard["buttons"] for button in row]
+        self.assertEqual(labels, ["Ответить", "Посмотреть профиль"])
+
+    async def test_admin_reply_button_sends_message_to_user(self) -> None:
+        await self.send("Привет")
+        await self.send("Ответить", user_id=ADMIN_ID, peer_id=ADMIN_ID)
+        await self.send("Здравствуйте, чем помочь?", user_id=ADMIN_ID, peer_id=ADMIN_ID)
+        to_user = [
+            params for params in self.sent()
+            if params.get("peer_id") == USER_ID and "Ответ от администратора" in params.get("message", "")
+        ]
+        self.assertEqual(len(to_user), 1)
+        self.assertIn("Здравствуйте", to_user[0]["message"])
 
     async def test_chat_setup_saves_subscription_for_the_chat(self) -> None:
         await self.send("[club1|@bot] /startgroup", peer_id=CHAT_PEER)

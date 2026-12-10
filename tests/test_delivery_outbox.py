@@ -468,7 +468,7 @@ class DeliveryOutboxTests(unittest.IsolatedAsyncioTestCase):
         original.write_text("файл", encoding="utf-8")
         row = await service.enqueue_telegram(bot, SendDocument(chat_id=1, document=FSInputFile(original)))
         snapshot = service.files.decode(json.loads(row["payload_json"]))["document"].path
-        future = datetime(2027, 3, 1, tzinfo=UTC).timestamp()
+        future = datetime(2027, 12, 1, tzinfo=UTC).timestamp()
         self.assertEqual(await service.cleanup(now=future), 1)
         self.assertFalse(Path(snapshot).exists())
         self.assertTrue(original.exists())

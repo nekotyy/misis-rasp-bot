@@ -79,6 +79,7 @@ from src.ocr_schedule import (
     compress_image_for_ocr,
 )
 from src.outbox_context import delivery_context
+from src.owner_context import format_context_lines, record_message
 from src.parser import MANUAL_REFRESH_PAUSE_SECONDS, ScheduleParser, compute_snapshot_hash
 from src.schedule_archive import ScheduleDayArchive
 from src.schedule_search import ScheduleSearchCatalog, SearchTarget, search_choice_label
@@ -904,6 +905,54 @@ def format_user_profile_link(platform: str, user_id: int | None, username: str |
         return f"{link_text} (ID: {user_id})"
 
 
+_TELEGRAM_ATTACHMENT_LABELS = (
+    ("photo", "фото"),
+    ("video", "видео"),
+    ("animation", "гифка"),
+    ("voice", "голосовое"),
+    ("video_note", "видеосообщение"),
+    ("audio", "аудио"),
+    ("document", "документ"),
+    ("sticker", "стикер"),
+    ("location", "геопозиция"),
+    ("contact", "контакт"),
+    ("poll", "опрос"),
+    ("dice", "кубик"),
+)
+
+
+def describe_telegram_message(message: Message) -> tuple[str | None, str | None]:
+    text = getattr(message, "text", None) or getattr(message, "caption", None)
+    attachment = next(
+        (label for attr, label in _TELEGRAM_ATTACHMENT_LABELS if getattr(message, attr, None) is not None),
+        None,
+    )
+    if getattr(message, "forward_origin", None) is not None:
+        attachment = f"пересланное ({attachment})" if attachment else "пересланное"
+    return text, attachment
+
+
+def build_owner_notification(
+    platform: str,
+    user_id: int,
+    username: str | None,
+    now: datetime | None = None,
+) -> str:
+    timestamp = now or datetime.now()
+    context_lines = format_context_lines(platform, user_id)
+    return "\n".join([
+        "<b>Новое сообщение пользователя</b>",
+        "",
+        f"<b>От:</b> {format_user_profile_link(platform, user_id, username, html=True)}",
+        f"<b>Время:</b> {timestamp:%d.%m.%Y %H:%M:%S}",
+        "",
+        "<b>Последние сообщения:</b>",
+        *[escape(line) for line in context_lines],
+        "",
+        "Нажми «Ответить», чтобы ответить пользователю.",
+    ])
+
+
 async def build_admin_status_text(
     db: Database,
     settings: Settings | None = None,
@@ -1062,13 +1111,33 @@ def build_dispatcher(
     dispatcher = Dispatcher()
 
     async def forward_unhandled_message(message: Message) -> None:
-        if (message.chat.type != "private" or message.from_user is None
-                or user_is_admin(message.from_user.id) or not settings.admin_telegram_id):
+        user = message.from_user
+        if (message.chat.type != "private" or user is None
+                or user_is_admin(user.id) or not settings.admin_telegram_id):
             return
         try:
             await message.bot.forward_message(settings.admin_telegram_id, message.chat.id, message.message_id)
         except Exception:
             logger.warning("Не удалось переслать сообщение Telegram администратору", exc_info=True)
+        profile_url = (
+            f"https://t.me/{user.username.lstrip('@')}"
+            if getattr(user, "username", None)
+            else f"tg://user?id={user.id}"
+        )
+        owner_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Ответить", callback_data=f"owner:reply:{user.id}")],
+            [InlineKeyboardButton(text="Посмотреть профиль", url=profile_url)],
+        ])
+        try:
+            sent = await message.bot.send_message(
+                settings.admin_telegram_id,
+                build_owner_notification("telegram", user.id, getattr(user, "username", None)),
+                reply_markup=owner_keyboard,
+            )
+            if sent is not None:
+                admin_reply_contexts[sent.message_id] = ("telegram", user.id, 0)
+        except Exception:
+            logger.warning("Не удалось отправить контекст сообщения Telegram администратору", exc_info=True)
 
     async def outgoing_context_middleware(handler, event, data):
         bot = data.get("bot")
@@ -1148,6 +1217,9 @@ def build_dispatcher(
     awaiting_user_report: dict[int, str] = {}
     user_report_drafts: dict[int, dict[str, str]] = {}
     admin_reply_contexts: dict[int, tuple[str, int, int]] = {}
+    # Админ нажал «Ответить» у пересланного сообщения: следующее его сообщение
+    # уйдёт пользователю. Ключ — id админа, значение — (платформа, id пользователя).
+    awaiting_owner_reply: dict[int, tuple[str, int]] = {}
     message_rate_limit: dict[int, float] = {}
     callback_rate_limit: dict[int, float] = {}
     message_rate_locks: dict[int, asyncio.Lock] = {}
@@ -1320,6 +1392,17 @@ def build_dispatcher(
         if user_id is None:
             return False
         return user_id in settings.admin_telegram_ids
+
+    async def owner_context_middleware(handler, event: Message, data: dict) -> Any:
+        sender = getattr(event, "from_user", None)
+        if (event.chat.type == "private" and sender is not None
+                and not user_is_admin(sender.id)):
+            text, attachment = describe_telegram_message(event)
+            if text or attachment:
+                record_message("telegram", sender.id, text, attachment)
+        return await handler(event, data)
+
+    dispatcher.message.outer_middleware(owner_context_middleware)
 
     async def user_is_editor(user_id: int | None) -> bool:
         if user_id is None:
@@ -3310,6 +3393,26 @@ def build_dispatcher(
             return
         await send_admin_reply_to_user(message, target_platform, target_user_id, reply_text, feedback_id)
 
+    @dispatcher.callback_query(F.data.startswith("owner:reply:"))
+    async def handle_owner_reply_callback(callback: CallbackQuery) -> None:
+        if callback.from_user is None or not user_is_admin(callback.from_user.id):
+            await safe_callback_answer(callback, "Недостаточно прав.", show_alert=True)
+            return
+        try:
+            target_user_id = int(callback.data.rsplit(":", 1)[1])
+        except (AttributeError, IndexError, ValueError):
+            await safe_callback_answer(callback)
+            return
+        awaiting_owner_reply[callback.from_user.id] = ("telegram", target_user_id)
+        await safe_callback_answer(callback, "Напиши ответ следующим сообщением.")
+        if callback.message is not None:
+            with contextlib.suppress(Exception):
+                await callback.bot.send_message(
+                    callback.from_user.id,
+                    f"Ответ пользователю <code>{target_user_id}</code>.\n"
+                    "Отправь текст одним сообщением или /cancel для отмены.",
+                )
+
     @dispatcher.message(Command("admin"))
     async def handle_admin_command(message: Message) -> None:
         await register_message_user(message)
@@ -5206,6 +5309,19 @@ def build_dispatcher(
                     subscription_data.get("subscription_title"),
                 ),
             )
+            return
+
+        owner_target = awaiting_owner_reply.get(message.from_user.id)
+        if owner_target is not None and user_is_admin(message.from_user.id):
+            stripped = message.text.strip()
+            if stripped.casefold() in {"/cancel", "отмена"}:
+                awaiting_owner_reply.pop(message.from_user.id, None)
+                await send_reply(message, "Ответ пользователю отменён.")
+                return
+            if stripped.startswith("/"):
+                return
+            awaiting_owner_reply.pop(message.from_user.id, None)
+            await send_admin_reply_to_user(message, owner_target[0], owner_target[1], stripped)
             return
 
         if getattr(message, "forward_origin", None) and not user_is_admin(message.from_user.id):
