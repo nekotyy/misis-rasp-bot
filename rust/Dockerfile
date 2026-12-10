@@ -25,7 +25,8 @@ RUN mkdir -p /app/runtime && chown -R appuser:appgroup /app
 USER appuser
 
 ENV DATABASE_PATH=/app/runtime/bot.db \
-    TZ=Europe/Moscow
-EXPOSE 8000 8080
+    TZ=Europe/Moscow \
+    PORT=8000
+EXPOSE 8000
 
 CMD ["/usr/local/bin/misis-rasp-bot"]
