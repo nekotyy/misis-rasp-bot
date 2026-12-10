@@ -28,6 +28,8 @@ services:
       - ./.env:/app/config/.env
 
   bot-rust:
+    # Запускать только вместо Python-бота: оба опрашивают один токен, и
+    # Telegram вернёт 409. Профиль rust не останавливает сервис bot сам.
     build:
       context: ./rust
       dockerfile: Dockerfile
@@ -42,8 +44,8 @@ services:
     environment:
       TZ: ${APP_TIMEZONE:-Europe/Moscow}
       DATABASE_PATH: /app/runtime/bot.db
+      PORT: 8000
     ports:
-      - "${WEB_BIND_IP:-127.0.0.1}:${WEB_PORT:-8080}:8080"
       - "${MINIAPP_API_BIND_IP:-127.0.0.1}:${MINIAPP_API_PORT:-8000}:8000"
     volumes:
       - ./runtime:/app/runtime
