@@ -152,9 +152,287 @@ pub fn remove_subscription(
     Ok(true)
 }
 
+/// Готовый к показу код связывания: в базе лежит только его хеш.
+pub fn create_link_request(
+    tx: &Transaction<'_>,
+    account_id: &str,
+    platform: &str,
+    user_id: i64,
+    ttl_seconds: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let mut random = [0_u8; 32];
+    getrandom::getrandom(&mut random).map_err(|_| "Не удалось получить случайный код")?;
+    let raw_token = URL_SAFE_NO_PAD.encode(random);
+    let token_hash = crate::miniapp_auth::hash_session_token(&raw_token);
+    let expires = (now + chrono::Duration::seconds(ttl_seconds))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let created = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    tx.execute(
+        "INSERT INTO account_link_requests (token_hash,initiator_account_id,initiator_platform,initiator_user_id,expires_at,created_at) VALUES (?,?,?,?,?,?)",
+        params![token_hash, account_id, platform, user_id, expires, created],
+    )?;
+    Ok((raw_token, expires))
+}
+
+/// Сливает аккаунт-инициатор с аккаунтом подтвердившей стороны. Пустой
+/// аккаунт подтвердившей стороны удаляется. Повторное использование кода и
+/// связывание аккаунта с самим собой отклоняются.
+pub fn confirm_link(
+    tx: &Transaction<'_>,
+    raw_token: &str,
+    target_platform: &str,
+    target_user_id: i64,
+    primary_choice: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    use rusqlite::OptionalExtension;
+    let token_hash = crate::miniapp_auth::hash_session_token(raw_token);
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let request: Option<(String, String)> = tx
+        .query_row(
+            "SELECT initiator_account_id, expires_at FROM account_link_requests WHERE token_hash=? AND used_at IS NULL",
+            [&token_hash],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((initiator_account_id, expires_at)) = request else {
+        return Ok(false);
+    };
+    let expires_ok = chrono::DateTime::parse_from_rfc3339(&expires_at)
+        .map(|value| value > now)
+        .unwrap_or(expires_at.as_str() > now_iso.as_str());
+    if !expires_ok {
+        return Ok(false);
+    }
+    let target_account_id =
+        get_or_create_account(tx, target_platform, target_user_id, None, None, &now_iso)?;
+    if target_account_id == initiator_account_id {
+        return Ok(false);
+    }
+
+    tx.execute(
+        "UPDATE account_identities SET account_id=? WHERE account_id=?",
+        params![initiator_account_id, target_account_id],
+    )?;
+
+    struct Subscription {
+        kind: String,
+        key: String,
+        title: Option<String>,
+        url: Option<String>,
+        group_name: Option<String>,
+        schedule_id: Option<i64>,
+        subgroup: i64,
+        primary: bool,
+        notifications: bool,
+    }
+    let subscriptions: Vec<Subscription> = {
+        let mut stmt = tx.prepare(
+            "SELECT subscription_type,subscription_key,subscription_title,subscription_url,group_name,schedule_id,university_subgroup,is_primary,notifications_enabled FROM account_subscriptions WHERE account_id=?",
+        )?;
+        let rows = stmt.query_map([&target_account_id], |r| {
+            Ok(Subscription {
+                kind: r.get(0)?,
+                key: r.get(1)?,
+                title: r.get(2)?,
+                url: r.get(3)?,
+                group_name: r.get(4)?,
+                schedule_id: r.get(5)?,
+                subgroup: r.get(6)?,
+                primary: r.get(7)?,
+                notifications: r.get(8)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for sub in &subscriptions {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM account_subscriptions WHERE account_id=? AND subscription_type=? AND subscription_key=?",
+                params![initiator_account_id, sub.kind, sub.key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            continue;
+        }
+        let make_primary = sub.primary && primary_choice == "target";
+        tx.execute(
+            "INSERT INTO account_subscriptions (account_id,subscription_type,subscription_key,subscription_title,subscription_url,group_name,schedule_id,university_subgroup,is_primary,notifications_enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![initiator_account_id, sub.kind, sub.key, sub.title, sub.url, sub.group_name, sub.schedule_id, sub.subgroup, make_primary, sub.notifications, now_iso, now_iso],
+        )?;
+    }
+    if primary_choice == "target" {
+        let target_primary: Option<String> = tx
+            .query_row(
+                "SELECT subscription_key FROM account_subscriptions WHERE account_id=? AND subscription_type='group' AND is_primary=1 LIMIT 1",
+                [&target_account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(key) = target_primary {
+            tx.execute(
+                "UPDATE account_subscriptions SET is_primary=CASE WHEN subscription_key=? THEN 1 ELSE 0 END WHERE account_id=? AND subscription_type='group'",
+                params![key, initiator_account_id],
+            )?;
+        }
+    }
+    sync_primary(tx, &initiator_account_id)?;
+    tx.execute(
+        "UPDATE account_link_requests SET used_at=?,confirmed_target_account_id=? WHERE token_hash=?",
+        params![now_iso, target_account_id, token_hash],
+    )?;
+    tx.execute("DELETE FROM accounts WHERE id=?", [&target_account_id])?;
+    Ok(true)
+}
+
+/// Отвязывает платформу в отдельный аккаунт с копией настроек и подписок и
+/// отзывает её сессии Mini App.
+pub fn unlink_identity(
+    tx: &Transaction<'_>,
+    account_id: &str,
+    platform: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use rusqlite::OptionalExtension;
+    let identities: i64 = tx.query_row(
+        "SELECT count(*) FROM account_identities WHERE account_id=?",
+        [account_id],
+        |r| r.get(0),
+    )?;
+    if identities < 2 {
+        return Err("Нельзя отвязать единственную платформу аккаунта".into());
+    }
+    let identity: Option<(i64,)> = tx
+        .query_row(
+            "SELECT user_id FROM account_identities WHERE account_id=? AND platform=?",
+            params![account_id, platform],
+            |r| Ok((r.get(0)?,)),
+        )
+        .optional()?;
+    let Some((user_id,)) = identity else {
+        return Err(format!("Платформа {platform} не привязана к аккаунту").into());
+    };
+    let settings: (String, String, String, bool, bool) = tx.query_row(
+        "SELECT theme,accent,density,reduced_motion,notifications_enabled FROM accounts WHERE id=?",
+        [account_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let mut random = [0_u8; 8];
+    getrandom::getrandom(&mut random).map_err(|_| "Не удалось получить идентификатор")?;
+    let new_account_id = format!(
+        "acc_{}",
+        random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    tx.execute(
+        "INSERT INTO accounts (id,theme,accent,density,reduced_motion,notifications_enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        params![new_account_id, settings.0, settings.1, settings.2, settings.3, settings.4, now_iso, now_iso],
+    )?;
+    tx.execute(
+        "UPDATE account_identities SET account_id=? WHERE platform=? AND user_id=?",
+        params![new_account_id, platform, user_id],
+    )?;
+    tx.execute(
+        "INSERT INTO account_subscriptions (account_id,subscription_type,subscription_key,subscription_title,subscription_url,group_name,schedule_id,university_subgroup,is_primary,notifications_enabled,created_at,updated_at) SELECT ?,subscription_type,subscription_key,subscription_title,subscription_url,group_name,schedule_id,university_subgroup,is_primary,notifications_enabled,?,? FROM account_subscriptions WHERE account_id=?",
+        params![new_account_id, now_iso, now_iso, account_id],
+    )?;
+    tx.execute(
+        "UPDATE miniapp_sessions SET revoked_at=? WHERE platform=? AND user_id=? AND revoked_at IS NULL",
+        params![now_iso, platform, user_id],
+    )?;
+    Ok(new_account_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn link_and_unlink_move_identities_and_subscriptions() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        let tx = db.transaction().unwrap();
+        let now = chrono::Utc::now();
+        let initiator = get_or_create_account(&tx, "telegram", 1, None, None, "now").unwrap();
+        let sub = AccountSubscription {
+            subscription_type: "group",
+            key: "group:-1",
+            title: Some("Группа"),
+            url: Some("url"),
+            group_name: Some("Группа"),
+            schedule_id: Some(-1),
+            subgroup: 0,
+            primary: true,
+            notifications: true,
+        };
+        add_subscription(&tx, &initiator, &sub, "now").unwrap();
+        let (token, expires) =
+            create_link_request(&tx, &initiator, "telegram", 1, 300, now).unwrap();
+        assert!(expires.contains('T'));
+        // Чужой аккаунт со своей подпиской.
+        let other = get_or_create_account(&tx, "vk", 2, None, None, "now").unwrap();
+        add_subscription(
+            &tx,
+            &other,
+            &AccountSubscription {
+                key: "teacher:5",
+                subscription_type: "teacher",
+                title: Some("Иванов"),
+                url: None,
+                group_name: None,
+                schedule_id: None,
+                subgroup: 0,
+                primary: false,
+                notifications: true,
+            },
+            "now",
+        )
+        .unwrap();
+        assert!(confirm_link(&tx, &token, "vk", 2, "initiator", now).unwrap());
+        let identities: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM account_identities WHERE account_id=?",
+                [&initiator],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(identities, 2);
+        let subs: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM account_subscriptions WHERE account_id=?",
+                [&initiator],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(subs, 2);
+        // Повторное использование кода отклоняется.
+        assert!(!confirm_link(&tx, &token, "vk", 2, "initiator", now).unwrap());
+        let new_account = unlink_identity(&tx, &initiator, "vk", now).unwrap();
+        assert!(new_account.starts_with("acc_"));
+        let remaining: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM account_identities WHERE account_id=?",
+                [&initiator],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1);
+        let moved_subs: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM account_subscriptions WHERE account_id=?",
+                [&new_account],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved_subs, 2);
+        tx.commit().unwrap();
+    }
+
     #[test]
     fn creates_identity_and_migrates_existing_user_once() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();

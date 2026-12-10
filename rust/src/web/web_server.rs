@@ -13,8 +13,9 @@ use tokio::sync::Mutex;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::account::{
-    add_subscription, get_or_create_account, remove_subscription, update_preferences,
-    update_subscription, AccountSubscription, Preferences,
+    add_subscription, confirm_link, create_link_request, get_or_create_account,
+    remove_subscription, unlink_identity, update_preferences, update_subscription,
+    AccountSubscription, Preferences,
 };
 use crate::config::Settings;
 use crate::miniapp_auth::{
@@ -71,6 +72,19 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/miniapp/v1/me/subscriptions/:sub_id",
             patch(patch_subscription).delete(del_subscription),
+        )
+        .route("/api/miniapp/v1/account-links", post(create_account_link))
+        .route(
+            "/api/miniapp/v1/account-links/confirm",
+            post(confirm_account_link),
+        )
+        .route(
+            "/api/miniapp/v1/me/identities/:platform",
+            axum::routing::delete(unlink_identity_handler),
+        )
+        .route(
+            "/api/miniapp/v1/avatar/:platform/:user_id",
+            get(get_user_avatar),
         )
         // Mini App Schedule & History
         .route("/api/miniapp/v1/schedule", get(get_schedule))
@@ -526,6 +540,331 @@ async fn del_subscription(
     } else {
         (StatusCode::NOT_FOUND, "Subscription not found").into_response()
     }
+}
+
+#[derive(Deserialize)]
+pub struct ConfirmLinkPayload {
+    pub token: String,
+    #[serde(default)]
+    pub primary_choice: Option<String>,
+}
+
+async fn create_account_link(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = extract_token(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "Missing token").into_response();
+    };
+    let mut db = state.db.lock().await;
+    let now_str = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let auth = match authenticate_session(&db, token, &now_str) {
+        Ok(Some(a)) => a,
+        _ => return (StatusCode::UNAUTHORIZED, "Invalid session").into_response(),
+    };
+    let (account_id, platform, user_id) = auth;
+    let created = match db.transaction() {
+        Ok(tx) => match create_link_request(
+            &tx,
+            &account_id,
+            &platform,
+            user_id,
+            300,
+            chrono::Utc::now(),
+        ) {
+            Ok((raw_token, expires_at)) if tx.commit().is_ok() => Some((raw_token, expires_at)),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    match created {
+        Some((token, expires_at)) => {
+            Json(json!({"token": token, "expires_at": expires_at})).into_response()
+        }
+        None => (StatusCode::INTERNAL_SERVER_ERROR, "Link request failed").into_response(),
+    }
+}
+
+async fn confirm_account_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ConfirmLinkPayload>,
+) -> Response {
+    let Some(token) = extract_token(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "Missing token").into_response();
+    };
+    let mut db = state.db.lock().await;
+    let now_str = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let auth = match authenticate_session(&db, token, &now_str) {
+        Ok(Some(a)) => a,
+        _ => return (StatusCode::UNAUTHORIZED, "Invalid session").into_response(),
+    };
+    let (_, platform, user_id) = auth;
+    let choice = payload.primary_choice.as_deref().unwrap_or("initiator");
+    let confirmed = match db.transaction() {
+        Ok(tx) => {
+            confirm_link(
+                &tx,
+                &payload.token,
+                &platform,
+                user_id,
+                choice,
+                chrono::Utc::now(),
+            )
+            .unwrap_or(false)
+                && tx.commit().is_ok()
+        }
+        Err(_) => false,
+    };
+    if confirmed {
+        Json(json!({"success": true})).into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            "Не удалось связать аккаунты (код истёк, неверен или аккаунты совпадают)",
+        )
+            .into_response()
+    }
+}
+
+async fn unlink_identity_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(platform): Path<String>,
+) -> Response {
+    let Some(token) = extract_token(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "Missing token").into_response();
+    };
+    let mut db = state.db.lock().await;
+    let now_str = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let auth = match authenticate_session(&db, token, &now_str) {
+        Ok(Some(a)) => a,
+        _ => return (StatusCode::UNAUTHORIZED, "Invalid session").into_response(),
+    };
+    let (account_id, _, _) = auth;
+    let result = match db.transaction() {
+        Ok(tx) => {
+            let outcome = unlink_identity(&tx, &account_id, &platform, chrono::Utc::now());
+            match outcome {
+                Ok(new_account_id) if tx.commit().is_ok() => Ok(new_account_id),
+                Ok(_) => Err("Не удалось сохранить отвязку".to_string()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    match result {
+        Ok(new_account_id) => {
+            Json(json!({"success": true, "new_account_id": new_account_id})).into_response()
+        }
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct AvatarQuery {
+    #[serde(default)]
+    pub v: Option<String>,
+}
+
+#[derive(Clone)]
+struct AvatarEntry {
+    at: f64,
+    unique_id: String,
+    bytes: Vec<u8>,
+    content_type: String,
+}
+
+fn avatar_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, AvatarEntry>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, AvatarEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn avatar_response(headers: &HeaderMap, entry: &AvatarEntry, now: f64) -> Response {
+    let etag = format!("\"{}\"", entry.unique_id);
+    let not_modified = headers
+        .get("if-none-match")
+        .and_then(|value| value.to_str().ok())
+        == Some(etag.as_str());
+    let cache_control = "no-cache, must-revalidate";
+    if not_modified {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [("Cache-Control", cache_control), ("ETag", etag.as_str())],
+        )
+            .into_response();
+    }
+    let body = axum::body::Body::from(entry.bytes.clone());
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        entry
+            .content_type
+            .parse()
+            .unwrap_or(axum::http::HeaderValue::from_static("image/jpeg")),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(cache_control),
+    );
+    if let Ok(value) = etag.parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::ETAG, value);
+    }
+    let _ = now;
+    response
+}
+
+async fn get_user_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((platform, user_id)): Path<(String, i64)>,
+    axum::extract::Query(_query): axum::extract::Query<AvatarQuery>,
+) -> Response {
+    let cache_key = format!("{platform}:{user_id}");
+    let now = chrono::Utc::now().timestamp() as f64;
+    if let Ok(cache) = avatar_cache().lock() {
+        if let Some(entry) = cache.get(&cache_key) {
+            if now - entry.at < 20.0 {
+                let entry = entry.clone();
+                return avatar_response(&headers, &entry, now);
+            }
+        }
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return (StatusCode::NOT_FOUND, "Avatar unavailable").into_response(),
+    };
+    let fetched = if platform == "telegram" && !state.settings.telegram_bot_token.is_empty() {
+        fetch_telegram_avatar(&client, &state.settings.telegram_bot_token, user_id).await
+    } else if platform == "vk" && !state.settings.vk_bot_token.is_empty() {
+        fetch_vk_avatar(&client, &state.settings.vk_bot_token, user_id).await
+    } else {
+        None
+    };
+    match fetched {
+        Some((unique_id, bytes, content_type)) => {
+            let entry = AvatarEntry {
+                at: now,
+                unique_id,
+                bytes,
+                content_type,
+            };
+            if let Ok(mut cache) = avatar_cache().lock() {
+                if cache.len() > 500 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, entry.clone());
+            }
+            avatar_response(&headers, &entry, now)
+        }
+        None => (StatusCode::NOT_FOUND, "Avatar not found").into_response(),
+    }
+}
+
+async fn fetch_telegram_avatar(
+    client: &reqwest::Client,
+    token: &str,
+    user_id: i64,
+) -> Option<(String, Vec<u8>, String)> {
+    let photos: Value = client
+        .get(format!(
+            "https://api.telegram.org/bot{token}/getUserProfilePhotos"
+        ))
+        .query(&[("user_id", user_id.to_string()), ("limit", "1".to_string())])
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let photo = photos
+        .pointer("/result/photos/0")?
+        .as_array()?
+        .last()?
+        .clone();
+    let file_id = photo.get("file_id")?.as_str()?;
+    let unique_id = photo
+        .get("file_unique_id")
+        .and_then(Value::as_str)
+        .unwrap_or(file_id)
+        .to_string();
+    let file: Value = client
+        .get(format!("https://api.telegram.org/bot{token}/getFile"))
+        .query(&[("file_id", file_id)])
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let path = file.pointer("/result/file_path")?.as_str()?;
+    let response = client
+        .get(format!("https://api.telegram.org/file/bot{token}/{path}"))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let bytes = response.bytes().await.ok()?.to_vec();
+    Some((unique_id, bytes, content_type))
+}
+
+async fn fetch_vk_avatar(
+    client: &reqwest::Client,
+    token: &str,
+    user_id: i64,
+) -> Option<(String, Vec<u8>, String)> {
+    let value: Value = client
+        .get("https://api.vk.com/method/users.get")
+        .query(&[
+            ("user_ids", user_id.to_string()),
+            (
+                "fields",
+                "photo_200,photo_100,photo_max_orig,has_photo".into(),
+            ),
+            ("access_token", token.to_string()),
+            ("v", "5.199".to_string()),
+        ])
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let user = value.get("response")?.as_array()?.first()?.clone();
+    let has_photo = user.get("has_photo").and_then(Value::as_i64).unwrap_or(1);
+    let url = ["photo_200", "photo_max_orig", "photo_100"]
+        .iter()
+        .find_map(|key| user.get(*key).and_then(Value::as_str))?;
+    if has_photo == 0 || url.contains("camera_") || url.is_empty() {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(url.as_bytes());
+    let unique_id: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let bytes = response.bytes().await.ok()?.to_vec();
+    Some((unique_id, bytes, content_type))
 }
 
 async fn get_schedule(State(state): State<AppState>, headers: HeaderMap) -> Response {

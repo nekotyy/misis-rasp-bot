@@ -1,4 +1,4 @@
-# Инвентаризация точек входа для переноса на Rust
+﻿# Инвентаризация точек входа для переноса на Rust
 
 Снимок исходного Python-кода ветки `rust-rewrite` после коммита `b0e1b85`; актуальные изменения `development` отдельно описаны в плане. Перечень получен статическим разбором декораторов Python: это исходная карта, а не доказательство полного покрытия. Декоратор с префиксом охватывает несколько действий; их нужно разобрать отдельно.
 
@@ -100,12 +100,12 @@
 | [`add_subscription`](../miniapp_api/app.py#L394) | `app.post('/api/miniapp/v1/me/subscriptions', response_model=SubscriptionDto)` | перенесено (`web_server.rs`) |
 | [`update_subscription`](../miniapp_api/app.py#L434) | `app.patch('/api/miniapp/v1/me/subscriptions/{sub_id}', response_model=SubscriptionDto)` | перенесено (`web_server.rs`) |
 | [`delete_subscription`](../miniapp_api/app.py#L467) | `app.delete('/api/miniapp/v1/me/subscriptions/{sub_id}')` | перенесено (`web_server.rs`) |
-| [`create_link_request`](../miniapp_api/app.py#L483) | `app.post('/api/miniapp/v1/account-links', response_model=CreateLinkRequestResponse)` | не перенесено |
-| [`confirm_link_request`](../miniapp_api/app.py#L496) | `app.post('/api/miniapp/v1/account-links/confirm')` | не перенесено |
-| [`unlink_identity`](../miniapp_api/app.py#L519) | `app.delete('/api/miniapp/v1/me/identities/{platform}')` | не перенесено |
+| [`create_link_request`](../miniapp_api/app.py#L483) | `app.post('/api/miniapp/v1/account-links')` | перенесено (`web_server.rs`, `account.rs`) |
+| [`confirm_link_request`](../miniapp_api/app.py#L496) | `app.post('/api/miniapp/v1/account-links/confirm')` | перенесено (`web_server.rs`, `account.rs`) |
+| [`unlink_identity`](../miniapp_api/app.py#L519) | `app.delete('/api/miniapp/v1/me/identities/{platform}')` | перенесено (`web_server.rs`, `account.rs`) |
 | [`get_schedule`](../miniapp_api/app.py#L636) | `app.get('/api/miniapp/v1/schedule', response_model=ScheduleResponse)` | перенесено (`web_server.rs`) |
 | [`get_history`](../miniapp_api/app.py#L674) | `app.get('/api/miniapp/v1/history', response_model=HistoryResponse)` | перенесено (`web_server.rs`) |
-| [`get_user_avatar`](../miniapp_api/app.py#L759) | `app.get('/api/miniapp/v1/avatar/{platform}/{user_id}')` | не перенесено |
+| [`get_user_avatar`](../miniapp_api/app.py#L759) | `app.get('/api/miniapp/v1/avatar/{platform}/{user_id}')` | перенесено (`web_server.rs`: кеш 20 с, ETag, 304) |
 | [`telemetry_session`](../miniapp_api/app.py#L907) | `app.post('/api/miniapp/v1/telemetry/session')` | перенесено (`web_server.rs`) |
 | [`telemetry_ping`](../miniapp_api/app.py#L924) | `app.post('/api/miniapp/v1/telemetry/ping')` | перенесено (`web_server.rs`) |
 | [`telemetry_event`](../miniapp_api/app.py#L937) | `app.post('/api/miniapp/v1/telemetry/event')` | перенесено (`web_server.rs`) |
