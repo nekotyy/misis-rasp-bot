@@ -269,6 +269,77 @@ fn enqueue_actions(
 
 /// Сетевой запрос выполняется до захвата общего подключения. Позиция VK
 /// сдвигается только после коммита: при сбое события придут повторно.
+/// Проверяет право на настройку беседы: нужен администратор или владелец.
+/// Ошибка API считается отказом, чтобы чужой участник не перенастроил беседу.
+async fn denied_group_setup(api: &ApiTransport, updates: &[Value]) -> Vec<bool> {
+    let mut denied = vec![false; updates.len()];
+    for (index, update) in updates.iter().enumerate() {
+        let Some(message) = update
+            .get("object")
+            .and_then(|object| object.get("message").or(Some(object)))
+        else {
+            continue;
+        };
+        let Some(peer_id) = message.get("peer_id").and_then(Value::as_i64) else {
+            continue;
+        };
+        if peer_id < crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
+            continue;
+        }
+        let text = message
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let setup = matches!(
+            text.as_str(),
+            "/startgroup"
+                | "/group"
+                | "startgroup"
+                | "group"
+                | "настройка группы"
+                | "настройки группы"
+                | "настроить группу"
+                | "группа"
+        ) || text.starts_with("/startgroup")
+            || text.starts_with("/group ")
+            || text.starts_with("startgroup ")
+            || text.starts_with("group ")
+            || text.starts_with("настройка группы")
+            || text.starts_with("настройки группы")
+            || text.starts_with("настроить группу")
+            || text.starts_with("группа ")
+            || text.starts_with("группа:")
+            || text.starts_with("группа -")
+            || text.starts_with("группа-");
+        if !setup {
+            continue;
+        }
+        let Some(from_id) = message.get("from_id").and_then(Value::as_i64) else {
+            denied[index] = true;
+            continue;
+        };
+        let allowed = api
+            .send(
+                "vk",
+                "messages.getConversationMembers",
+                &serde_json::json!({"peer_id": peer_id}),
+            )
+            .await
+            .ok()
+            .and_then(|response| response.get("items").and_then(Value::as_array).cloned())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("member_id").and_then(Value::as_i64) == Some(from_id)
+                        && (item.get("is_admin").and_then(Value::as_bool) == Some(true)
+                            || item.get("is_owner").and_then(Value::as_bool) == Some(true))
+                })
+            });
+        denied[index] = !allowed;
+    }
+    denied
+}
+
 pub async fn poll_once(
     runtime: &mut VkRuntime,
     api: &ApiTransport,
@@ -309,6 +380,7 @@ pub async fn poll_once(
         let now_naive = now.with_timezone(&timezone).naive_local();
         let now_text = now_naive.format("%Y-%m-%dT%H:%M:%S").to_string();
         let prepared = prepare_schedules(db, settings, parser, &updates, now_naive).await;
+        let denied = denied_group_setup(api, &updates).await;
         let mut db = db.lock().await;
         let groups = GroupCatalog::new(load_groups(&db).map_err(VkPollError::Database)?);
         let teachers = load_targets(&db, "teacher").map_err(VkPollError::Database)?;
@@ -331,12 +403,28 @@ pub async fn poll_once(
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(VkPollError::Database)?;
         let mut fresh = Vec::new();
-        for update in &updates {
+        for (index, update) in updates.iter().enumerate() {
             if runtime.dedup.seen(update) {
                 continue;
             }
             let key = crate::vk_poll::dedup_key(update)
                 .unwrap_or_else(|| format!("batch-{ts}-{processed}"));
+            if denied[index] {
+                let peer_id = update
+                    .pointer("/object/message/peer_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let action = crate::vk_engine::vk_send_message(
+                    peer_id,
+                    "Настройка беседы доступна только администраторам беседы или пользователю, добавившему бота.",
+                    None,
+                );
+                enqueue_actions(&tx, &key, &[action], context.timestamp)
+                    .map_err(VkPollError::Database)?;
+                fresh.push(update.clone());
+                processed += 1;
+                continue;
+            }
             let actions = runtime
                 .engine
                 .handle_with_prepared(
@@ -455,6 +543,43 @@ mod tests {
         assert_eq!(group_id_from(&json!({"groups": [{"id": 3}]})), Some(3));
         assert_eq!(group_id_from(&json!({"items": [{"id": 4}]})), Some(4));
         assert_eq!(group_id_from(&json!({"error": {"error_code": 5}})), None);
+    }
+
+    #[tokio::test]
+    async fn chat_group_setup_requires_chat_admin() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for admin in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 8192];
+                let _ = stream.read(&mut buffer).unwrap();
+                let body = if admin {
+                    r#"{"response":{"items":[{"member_id":7,"is_admin":true}]}}"#
+                } else {
+                    r#"{"response":{"items":[{"member_id":7,"is_admin":false}]}}"#
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let base = format!("http://{addr}");
+        let api = ApiTransport::new(&base, &base, "".into(), "fake".into(), "5.199").unwrap();
+        let update = json!({
+            "type": "message_new",
+            "object": {"message": {"peer_id": 2_100_000_001_i64, "from_id": 7, "text": "/startgroup"}}
+        });
+        let first = denied_group_setup(&api, std::slice::from_ref(&update)).await;
+        assert_eq!(first, vec![false]);
+        let second = denied_group_setup(&api, std::slice::from_ref(&update)).await;
+        assert_eq!(second, vec![true]);
+        server.join().unwrap();
     }
 
     #[test]
