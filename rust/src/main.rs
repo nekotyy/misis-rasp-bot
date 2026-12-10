@@ -717,7 +717,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 7. Веб-сервер axum (порт 8000 или из PORT)
+    // 7. Мониторинг служб: раз в пять минут проверяет сайт, базу и живость
+    // приёмников, при смене состояния один раз пишет администраторам.
+    {
+        let monitor_settings = settings_arc.clone();
+        let monitor_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            misis_rasp_core::health::run_monitor(monitor_settings, monitor_shutdown).await;
+        });
+    }
+
+    // 8. Веб-сервер axum (порт 8000 или из PORT)
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8000".into())
         .parse::<u16>()

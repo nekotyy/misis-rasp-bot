@@ -122,7 +122,7 @@
 | `enqueue_or_run_auto_daily_lesson_counter` | 23:20 и 23:50 за текущий день; 01:00 и 05:00 за предыдущий, при включённом счётчике | проверено (`lesson_counters::sync_for_date` + планировщик в `main.rs`) |
 | `send_admin_backup` | интервал из конфигурации, при включённых backup | не выполнено |
 | `enqueue_or_run_db_cleanup` | понедельник 04:30 | частично: реализован метод `cleanup_old_records` в `scheduler.rs` |
-| `run_system_health_check` | каждые 5 минут | не выполнено |
+| `run_system_health_check` | каждые 5 минут | проверено (`health.rs`: сайт, база, живость приёмников, алерт один раз на смену состояния) |
 | `refresh_group_catalog` | настроенный интервал дней, при наличии каталога | не выполнено |
 | `retry_group_catalog_departments` | каждые 30 минут, при наличии каталога | не выполнено |
 | `promote_pending_teacher_subscribers` | каждые 30 минут, при наличии поискового каталога | не выполнено |

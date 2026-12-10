@@ -125,6 +125,7 @@ pub async fn poll_once(
         .poll_once(api)
         .await
         .map_err(VkPollError::Transport)?;
+    crate::health::mark_vk_ok();
     let (ts, updates) = match batch {
         PollResult::Batch { ts, updates } => (ts, updates),
         PollResult::Refreshed => {

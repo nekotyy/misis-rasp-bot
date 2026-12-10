@@ -28,6 +28,7 @@ pub async fn poll_once(
     parser: Option<&ScheduleParser>,
 ) -> Result<PollOutcome, PollError> {
     let updates = poll.fetch(api).await.map_err(PollError::Transport)?;
+    crate::health::mark_telegram_ok();
     if updates.is_empty() {
         return Ok(PollOutcome::Processed(0));
     }

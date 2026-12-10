@@ -115,6 +115,7 @@ mod tests {
 }
 pub mod account;
 pub mod group_catalog;
+pub mod health;
 pub mod notification;
 pub mod scheduler;
 pub mod search;
