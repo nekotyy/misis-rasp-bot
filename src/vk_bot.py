@@ -55,6 +55,7 @@ from src.ocr_schedule import (
     OcrEngineError,
     compress_image_for_ocr,
 )
+from src.owner_context import format_context_lines, record_message
 from src.parser import MANUAL_REFRESH_PAUSE_SECONDS, ScheduleParser, compute_snapshot_hash
 from src.schedule_archive import ScheduleDayArchive
 from src.schedule_search import ScheduleSearchCatalog, SearchTarget, search_choice_label
@@ -244,6 +245,39 @@ def make_vk_keyboard(rows: list[list[str]]) -> str:
         for label in row:
             keyboard.add(Text(label))
     return keyboard.get_json()
+
+
+def owner_notify_keyboard(profile_url: str) -> str:
+    keyboard = Keyboard(one_time=False, inline=False)
+    keyboard.add(Text("Ответить")).row()
+    keyboard.add(OpenLink(profile_url, "Посмотреть профиль"))
+    return keyboard.get_json()
+
+
+def describe_vk_message(message) -> tuple[str | None, str | None]:
+    text = getattr(message, "text", "") or None
+    labels: list[str] = []
+    for attachment in getattr(message, "attachments", None) or []:
+        kind = getattr(attachment, "type", None)
+        labels.append(getattr(kind, "value", None) or str(kind) if kind else "вложение")
+    if getattr(message, "fwd_messages", None):
+        labels.append("пересланное")
+    return text, ", ".join(labels) if labels else None
+
+
+def build_vk_owner_notification(user_id: int, now: datetime | None = None) -> str:
+    timestamp = now or datetime.now()
+    return "\n".join([
+        "Новое сообщение пользователя",
+        "",
+        f"От: {format_user_profile_link('vk', user_id, None, html=False)}",
+        f"Время: {timestamp:%d.%m.%Y %H:%M:%S}",
+        "",
+        "Последние сообщения:",
+        *format_context_lines("vk", user_id),
+        "",
+        "Нажми «Ответить», чтобы ответить пользователю.",
+    ])
 
 
 def vk_help_main_keyboard() -> str:
@@ -788,6 +822,10 @@ def build_vk_bot(
     admin_ocr_apply_locks: set[int] = set()
     message_rate_limit: dict[int, float] = {}
     message_rate_locks: dict[int, asyncio.Lock] = {}
+    # Кому отвечает админ после кнопки «Ответить»: id админа -> id пользователя.
+    owner_reply_targets: dict[int, int] = {}
+    # Уведомление -> его автор: позволяет ответить Reply на конкретное сообщение.
+    owner_notification_targets: dict[int, int] = {}
     name_refreshed_at: dict[int, float] = {}
     # Долгие админские операции (рассылка, перепарсинг, подсчёт) идут в фоне:
     # сообщения одного диалога обрабатываются по очереди, и иначе админ минутами
@@ -2082,6 +2120,11 @@ def build_vk_bot(
         normalized = text.casefold()
         mode = peer_modes.get(peer_id, "main_menu")
 
+        if peer_id < VK_CHAT_PEER_ID_THRESHOLD and not user_is_admin(user_id):
+            ctx_text, ctx_attachment = describe_vk_message(message)
+            if ctx_text or ctx_attachment:
+                record_message("vk", user_id, ctx_text, ctx_attachment)
+
         async def forward_unhandled_message() -> None:
             if peer_id >= VK_CHAT_PEER_ID_THRESHOLD or user_is_admin(user_id) or not settings.admin_vk_id:
                 return
@@ -2093,6 +2136,53 @@ def build_vk_bot(
                 )
             except Exception:
                 logger.warning("Не удалось переслать сообщение VK администратору", exc_info=True)
+            try:
+                notification_id = await vk_send_message(
+                    bot.api,
+                    settings.admin_vk_id,
+                    build_vk_owner_notification(user_id),
+                    keyboard=owner_notify_keyboard(f"https://vk.com/id{user_id}"),
+                )
+                owner_reply_targets[settings.admin_vk_id] = user_id
+                if notification_id is not None:
+                    owner_notification_targets[notification_id] = user_id
+                    if len(owner_notification_targets) > 200:
+                        for stale_id in list(owner_notification_targets)[:100]:
+                            owner_notification_targets.pop(stale_id, None)
+            except Exception:
+                logger.warning("Не удалось отправить контекст сообщения VK администратору", exc_info=True)
+
+        async def send_owner_reply(admin_peer_id: int, target_user_id: int, reply_text: str) -> None:
+            try:
+                await show_screen(target_user_id, f"Ответ от администратора:\n\n{reply_text}")
+            except Exception as exc:
+                await show_screen(admin_peer_id, f"Ошибка отправки пользователю VK {target_user_id}: {exc}")
+                return
+            await show_screen(admin_peer_id, f"Ответ отправлен пользователю {target_user_id}.")
+
+        if user_is_admin(user_id):
+            reply_message = getattr(message, "reply_message", None)
+            reply_target = owner_notification_targets.get(getattr(reply_message, "id", None))
+            if reply_target is not None and text and not text.startswith("/"):
+                peer_modes.pop(peer_id, None)
+                await send_owner_reply(peer_id, reply_target, text)
+                return
+            if text == "Ответить" and user_id in owner_reply_targets:
+                peer_modes[peer_id] = "owner_reply"
+                await show_screen(peer_id, "Напиши ответ пользователю одним сообщением или «Отмена».")
+                return
+            if mode == "owner_reply" and text:
+                target_user_id = owner_reply_targets.pop(user_id, None)
+                peer_modes.pop(peer_id, None)
+                if text in {"Отмена", "/cancel"}:
+                    await show_screen(peer_id, "Ответ пользователю отменён.",
+                                      keyboard=menu_keyboard(await db.get_user("vk", user_id),
+                                                             await user_is_editor(user_id),
+                                                             user_is_admin(user_id)))
+                    return
+                if target_user_id is not None and not text.startswith("/"):
+                    await send_owner_reply(peer_id, target_user_id, text)
+                    return
 
         has_attachments = bool(getattr(message, "attachments", None))
         if ((has_attachments or getattr(message, "fwd_messages", None))

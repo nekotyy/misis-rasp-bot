@@ -9,6 +9,7 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from src.config import Settings
 from src.db import Database
+from src.owner_context import clear_messages
 from src.telegram_bot import build_dispatcher
 from src.vk_bot import build_vk_bot
 
@@ -94,6 +95,55 @@ class FeedbackAndAppCommandsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.forward_message.await_count, 2)
         self.assertEqual(bot.forward_message.await_args_list[0].args, (self.admin_id, self.user_id, 101))
         self.assertEqual(bot.forward_message.await_args_list[1].args, (self.admin_id, self.user_id, 102))
+
+    async def test_telegram_owner_notification_has_context_and_action_buttons(self):
+        user_id = 555777
+        clear_messages("telegram", user_id)
+        bot = AsyncMock(spec=Bot)
+        bot.send_message = AsyncMock(return_value=create_mock_message(self.admin_id, self.admin_id, "ok", bot=bot))
+        for update_id, text in enumerate(("Первое сообщение", "Второе сообщение"), 1):
+            await self.dispatcher.feed_update(
+                bot=bot,
+                update=Update(update_id=update_id, message=create_mock_message(user_id, user_id, text, bot=bot)),
+            )
+        owner_calls = [call for call in bot.send_message.await_args_list if call.args[0] == self.admin_id]
+        self.assertTrue(owner_calls, "владельцу должно уходить уведомление с контекстом")
+        text = owner_calls[-1].args[1]
+        self.assertIn("Первое сообщение", text)
+        self.assertIn("Второе сообщение", text)
+        keyboard = owner_calls[-1].kwargs["reply_markup"]
+        labels = [button.text for row in keyboard.inline_keyboard for button in row]
+        self.assertEqual(labels, ["Ответить", "Посмотреть профиль"])
+
+    async def test_telegram_owner_reply_button_sends_message_to_user(self):
+        user_id = 555778
+        clear_messages("telegram", user_id)
+        bot = AsyncMock(spec=Bot)
+        bot.send_message = AsyncMock(return_value=create_mock_message(self.admin_id, self.admin_id, "ok", bot=bot))
+        await self.dispatcher.feed_update(
+            bot=bot, update=Update(update_id=201, message=create_mock_message(user_id, user_id, "Привет", bot=bot)),
+        )
+        callback = CallbackQuery(
+            id="cb_owner_1",
+            from_user=User(id=self.admin_id, is_bot=False, first_name="Admin"),
+            chat_instance="test_chat_instance",
+            message=create_mock_message(self.admin_id, self.admin_id, "notify", bot=bot),
+            data=f"owner:reply:{user_id}",
+        ).as_(bot)
+        await self.dispatcher.feed_update(bot=bot, update=Update(update_id=202, callback_query=callback))
+        await self.dispatcher.feed_update(
+            bot=bot,
+            update=Update(
+                update_id=203,
+                message=create_mock_message(self.admin_id, self.admin_id, "Ответ поддержки", bot=bot),
+            ),
+        )
+        user_calls = [
+            call for call in bot.send_message.call_args_list
+            if call.args[0] == user_id and "Ответ от администратора" in call.args[1]
+        ]
+        self.assertEqual(len(user_calls), 1)
+        self.assertIn("Ответ поддержки", user_calls[0].args[1])
 
     async def test_database_feedback_lifecycle(self):
         fb_id = await self.db.create_feedback_message(
