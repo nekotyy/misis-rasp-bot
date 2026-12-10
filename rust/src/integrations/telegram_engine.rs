@@ -816,17 +816,61 @@ pub async fn process_poll_updates(
         } else {
             None
         };
-        match engine
-            .handle_with_snapshot(
-                db,
-                &update,
-                context,
-                resolved.as_ref().map(Option::as_ref),
-                private_setup_actions.or(search_actions).or(week_actions),
-                group_access,
-            )
-            .map_err(PollError::Handler)?
-        {
+        let handled = engine.handle_with_snapshot(
+            db,
+            &update,
+            context,
+            resolved.as_ref().map(Option::as_ref),
+            private_setup_actions.or(search_actions).or(week_actions),
+            group_access,
+        );
+        let handled = match handled {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if error.downcast_ref::<rusqlite::Error>().is_some() {
+                    // Ошибка хранилища: событие нельзя подтверждать, нужен останов.
+                    return Err(PollError::Handler(error));
+                }
+                let message = error.to_string();
+                eprintln!("Telegram: ошибка обработки события: {message}");
+                let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+                let _ = db.execute(
+                    "INSERT INTO system_errors(component,error_type,message,details,created_at) VALUES ('telegram','handler',?,'',?)",
+                    rusqlite::params![message, created],
+                );
+                let text = format!(
+                    "<b>Ошибка обработки события Telegram</b>\n\n<code>{}</code>",
+                    crate::format::escape_html(&message)
+                );
+                let actions: Vec<BotAction> = context
+                    .settings
+                    .admin_telegram_ids
+                    .iter()
+                    .map(|admin_id| BotAction {
+                        method: "sendMessage".into(),
+                        payload: serde_json::json!({
+                            "chat_id": admin_id,
+                            "text": text,
+                            "parse_mode": "HTML"
+                        }),
+                    })
+                    .collect();
+                if !actions.is_empty() {
+                    if let Some(update_id) = update.get("update_id").and_then(Value::as_i64) {
+                        let _ = enqueue_actions(db, update_id, &actions, context.timestamp);
+                    }
+                }
+                if !poll.acknowledge(&update) {
+                    return Ok(PollOutcome::Unsupported {
+                        processed,
+                        update_id: None,
+                    });
+                }
+                processed += 1;
+                continue;
+            }
+        };
+        match handled {
             HandleOutcome::Handled => {
                 if let Some(search) = next_search {
                     engine.search = search;

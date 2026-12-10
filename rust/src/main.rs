@@ -203,13 +203,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     tokio::spawn(async move {
         while cleanup_rx.recv().await.is_some() {
-            let db = db_cleanup.lock().await;
+            let mut db = db_cleanup.lock().await;
             let now_str = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
             if sched_cleanup
                 .cleanup_old_records(&db, 90, &now_str)
                 .is_err()
             {
                 eprintln!("Не удалось очистить устаревшие журналы");
+            }
+            #[cfg(target_os = "linux")]
+            match misis_rasp_core::storage::outbox_maintenance::cleanup_batch(
+                &mut db,
+                chrono::Utc::now(),
+                500,
+            ) {
+                Ok(result) => println!(
+                    "Обслуживание outbox: удалено записей {}, файлов {}",
+                    result.removed_rows, result.removed_files
+                ),
+                Err(error) => eprintln!("Обслуживание outbox не завершено: {error}"),
             }
             cleanup_trigger.finished();
         }
@@ -728,7 +740,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 8. Веб-сервер axum (порт 8000 или из PORT)
+    // 8. Автоматическая выгрузка базы администратору раз в два дня.
+    if let Some(admin_id) = settings_arc.admin_telegram_ids.first().copied() {
+        let backup_db = db_mutex.clone();
+        let mut backup_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let period = Duration::from_secs(2 * 24 * 60 * 60);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    changed = backup_shutdown.changed() => {
+                        if changed.is_err() || *backup_shutdown.borrow() { break; }
+                    }
+                    _ = interval.tick() => {}
+                }
+                let mut db = backup_db.lock().await;
+                let now = chrono::Utc::now().timestamp() as f64;
+                let started =
+                    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
+                if let Ok(tx) = started {
+                    if misis_rasp_core::admin_tasks::enqueue(
+                        &tx,
+                        "download_db",
+                        "telegram",
+                        &admin_id.to_string(),
+                        now,
+                    )
+                    .is_ok()
+                    {
+                        let _ = tx.commit();
+                    }
+                }
+            }
+        });
+    }
+
+    // 9. Веб-сервер axum (порт 8000 или из PORT)
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8000".into())
         .parse::<u16>()
