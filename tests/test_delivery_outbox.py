@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import time
 from unittest.mock import AsyncMock, patch
@@ -450,7 +450,7 @@ class DeliveryOutboxTests(unittest.IsolatedAsyncioTestCase):
         original.write_text("файл", encoding="utf-8")
         row = await service.enqueue_telegram(bot, SendDocument(chat_id=1, document=FSInputFile(original)))
         snapshot = service.files.decode(json.loads(row["payload_json"]))["document"].path
-        future = datetime(2027, 3, 1, tzinfo=UTC).timestamp()
+        future = (datetime.now(UTC) + timedelta(days=120)).timestamp()
         self.assertEqual(await service.cleanup(now=future), 1)
         self.assertFalse(Path(snapshot).exists())
         self.assertTrue(original.exists())
