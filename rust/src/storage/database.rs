@@ -1279,7 +1279,7 @@ pub struct GroupUserStat {
 pub fn group_user_stats(conn: &Connection) -> rusqlite::Result<Vec<GroupUserStat>> {
     let mut stmt = conn.prepare(
         "SELECT subscription_title,
-                COUNT(*),
+                COUNT(*) AS users_count,
                 SUM(CASE WHEN (platform='telegram' AND user_id>0) OR (platform='vk' AND user_id<2000000000) THEN 1 ELSE 0 END),
                 SUM(CASE WHEN (platform='telegram' AND user_id<0) OR (platform='vk' AND user_id>=2000000000) THEN 1 ELSE 0 END),
                 SUM(CASE WHEN platform='telegram' AND user_id<0 THEN 1 ELSE 0 END),

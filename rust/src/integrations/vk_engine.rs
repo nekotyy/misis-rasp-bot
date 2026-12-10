@@ -23,6 +23,9 @@ pub struct VkEngine {
     pub lesson_delete_one_drafts: HashMap<i64, Value>,
     pub awaiting_import_lessons: HashSet<i64>,
     pub import_lessons_drafts: HashMap<i64, Vec<crate::lesson_config::ImportedGroup>>,
+    pub users_page: HashMap<i64, usize>,
+    pub user_search: HashMap<i64, (String, usize)>,
+    pub awaiting_user_search: HashSet<i64>,
 }
 
 impl VkEngine {
@@ -373,16 +376,6 @@ impl VkEngine {
             return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
         }
 
-        if normalized == "пользователи" && is_admin {
-            let stats = crate::database::collect_admin_status(tx)?;
-            let text = format!(
-                "<b>Пользователи</b>\n───────────────────────────\nВсего: <b>{}</b>\n• Telegram: <b>{}</b>\n• ВКонтакте: <b>{}</b>",
-                stats.total_users, stats.telegram_users, stats.vk_users
-            );
-            let kb = vk_admin_people_keyboard();
-            return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
-        }
-
         if normalized == "разослать" && is_admin {
             self.awaiting_admin_json_import.remove(&actor_id);
             self.admin_json_drafts.remove(&actor_id);
@@ -586,6 +579,9 @@ impl VkEngine {
             self.lesson_delete_one_drafts.remove(&actor_id);
             self.awaiting_import_lessons.remove(&actor_id);
             self.import_lessons_drafts.remove(&actor_id);
+            self.users_page.remove(&actor_id);
+            self.user_search.remove(&actor_id);
+            self.awaiting_user_search.remove(&actor_id);
             if user.subscription_key.is_none() {
                 self.awaiting_group.insert(actor_id);
                 return Ok(Some(vec![vk_send_message(peer_id, group_prompt(), None)]));
@@ -638,6 +634,27 @@ impl VkEngine {
                 &text,
             )? {
                 return Ok(Some(actions));
+            }
+            if self.awaiting_user_search.contains(&actor_id)
+                || matches!(
+                    normalized.as_str(),
+                    "пользователи"
+                        | "предыдущая страница"
+                        | "следующая страница"
+                        | "поиск пользователя"
+                        | "искать снова"
+                        | "все пользователи"
+                        | "тестовая рассылка"
+                        | "последнее изменение"
+                        | "информация по группам"
+                        | "статистика по курсам"
+                )
+            {
+                if let Some(actions) =
+                    self.handle_vk_people(tx, peer_id, actor_id, context, now, &normalized, &text)?
+                {
+                    return Ok(Some(actions));
+                }
             }
         }
 
@@ -1247,6 +1264,152 @@ impl VkEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_vk_people(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        peer_id: i64,
+        actor_id: i64,
+        context: &EngineContext<'_>,
+        now: &str,
+        normalized: &str,
+        text: &str,
+    ) -> Result<Option<Vec<BotAction>>, Box<dyn std::error::Error>> {
+        let send = |message: String, keyboard: Value| {
+            Some(vec![vk_send_message(peer_id, &message, Some(keyboard))])
+        };
+        if self.awaiting_user_search.contains(&actor_id) {
+            if matches!(normalized, "назад в админку") {
+                self.awaiting_user_search.remove(&actor_id);
+                return Ok(None);
+            }
+            self.awaiting_user_search.remove(&actor_id);
+            let query = text.trim().to_string();
+            if query.is_empty() {
+                return Ok(send(
+                    "Поиск пользователя\n\nПришли запрос одним сообщением.".into(),
+                    vk_simple_keyboard(&[&["Отменить"]]),
+                ));
+            }
+            let users = crate::database::list_all_users(tx)?;
+            let matches: Vec<&UserRecord> = users
+                .iter()
+                .filter(|user| vk_user_matches(user, &query))
+                .collect();
+            if matches.is_empty() {
+                return Ok(send(
+                    format!("Поиск пользователя\n───────────────────────────\nПо запросу «{query}» ничего не найдено."),
+                    vk_simple_keyboard(&[&["Искать снова"], &["Все пользователи"], &["Назад в админку"]]),
+                ));
+            }
+            let owned: Vec<UserRecord> = matches.into_iter().cloned().collect();
+            self.user_search.insert(actor_id, (query.clone(), 0));
+            return Ok(send(
+                vk_users_message(&owned, 0, true),
+                vk_users_keyboard(0, vk_total_pages(owned.len()), true),
+            ));
+        }
+        match normalized {
+            "пользователи" | "все пользователи" => {
+                self.user_search.remove(&actor_id);
+                self.users_page.insert(actor_id, 0);
+                let users = crate::database::list_all_users(tx)?;
+                if users.is_empty() {
+                    return Ok(send(
+                        "Пользователи бота\n───────────────────────────\nПока никто не зарегистрирован.".into(),
+                        vk_simple_keyboard(&[&["Назад в админку"]]),
+                    ));
+                }
+                Ok(send(
+                    vk_users_message(&users, 0, false),
+                    vk_users_keyboard(0, vk_total_pages(users.len()), false),
+                ))
+            }
+            "поиск пользователя" | "искать снова" => {
+                self.awaiting_user_search.insert(actor_id);
+                Ok(send(
+                    "Поиск пользователя\n\nПришли запрос одним сообщением.\nПоддерживается поиск по айди, @username, имени, фамилии и названию группы.".into(),
+                    vk_simple_keyboard(&[&["Отменить"]]),
+                ))
+            }
+            "предыдущая страница" | "следующая страница" => {
+                let delta: isize = if normalized == "предыдущая страница" {
+                    -1
+                } else {
+                    1
+                };
+                if let Some((query, page)) = self.user_search.get(&actor_id).cloned() {
+                    let users = crate::database::list_all_users(tx)?;
+                    let matches: Vec<&UserRecord> = users
+                        .iter()
+                        .filter(|user| vk_user_matches(user, &query))
+                        .collect();
+                    let owned: Vec<UserRecord> = matches.into_iter().cloned().collect();
+                    let total = vk_total_pages(owned.len());
+                    let page = (page as isize + delta).clamp(0, total as isize - 1) as usize;
+                    self.user_search.insert(actor_id, (query, page));
+                    return Ok(send(
+                        vk_users_message(&owned, page, true),
+                        vk_users_keyboard(page, total, true),
+                    ));
+                }
+                let users = crate::database::list_all_users(tx)?;
+                let total = vk_total_pages(users.len());
+                let page = self.users_page.get(&actor_id).copied().unwrap_or(0);
+                let page = (page as isize + delta).clamp(0, total as isize - 1) as usize;
+                self.users_page.insert(actor_id, page);
+                Ok(send(
+                    vk_users_message(&users, page, false),
+                    vk_users_keyboard(page, total, false),
+                ))
+            }
+            "тестовая рассылка" => {
+                let broadcast = crate::notification::Broadcast {
+                    event_id: &format!("vk-test-broadcast-{}", context.timestamp as u64),
+                    plain: "Тестовое уведомление: бот активен и рассылка работает.",
+                    telegram: None,
+                    vk: None,
+                    campaign: "notification",
+                    target_platform: "all",
+                    audience: "all",
+                    schedule_id: None,
+                    subscription_key: None,
+                    subgroup: None,
+                };
+                let count = crate::notification::enqueue_broadcast_in_transaction(
+                    tx,
+                    &broadcast,
+                    context.timestamp,
+                )?;
+                Ok(send(
+                    format!("Тестовая рассылка\n\nСообщение поставлено в очередь: {count}."),
+                    vk_admin_people_keyboard(),
+                ))
+            }
+            "последнее изменение" => {
+                let date = context.now.date().format("%Y-%m-%d").to_string();
+                let rows = crate::database::daily_change_groups(tx, &date)?;
+                let message = crate::telegram_admin::format_daily_change_report(
+                    "Последние изменения за сегодня",
+                    &rows,
+                );
+                Ok(send(message, vk_admin_monitor_keyboard()))
+            }
+            "информация по группам" => {
+                let rows = crate::database::group_user_stats(tx)?;
+                let message = crate::telegram_admin::format_group_user_stats(&rows);
+                Ok(send(message, vk_admin_monitor_keyboard()))
+            }
+            "статистика по курсам" => {
+                let report = crate::course_stats::collect(tx, context.now.date())?;
+                let message = crate::course_stats::format_report(&report, false);
+                let _ = now;
+                Ok(send(message, vk_admin_monitor_keyboard()))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn handle_message_event(
         &mut self,
         tx: &rusqlite::Transaction<'_>,
@@ -1419,6 +1582,120 @@ fn format_vk_settings(user: &UserRecord) -> String {
         • Подгруппа: <b>{subgroup}</b>",
         crate::format::escape_html(sub)
     )
+}
+
+fn vk_total_pages(count: usize) -> usize {
+    count.div_ceil(20).max(1)
+}
+
+fn vk_user_matches(user: &UserRecord, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    [
+        user.platform.as_str(),
+        user.username.as_deref().unwrap_or(""),
+        user.full_name.as_deref().unwrap_or(""),
+        user.subscription_title.as_deref().unwrap_or(""),
+        user.group_name.as_deref().unwrap_or(""),
+        &user.user_id.to_string(),
+    ]
+    .iter()
+    .any(|value| value.to_lowercase().contains(&query))
+}
+
+fn vk_user_line(user: &UserRecord) -> String {
+    let platform = if user.platform == "telegram" {
+        "tg"
+    } else {
+        user.platform.as_str()
+    };
+    let name = user.full_name.as_deref().unwrap_or("Без имени");
+    let nick = if user.platform == "vk" {
+        user.full_name.clone().unwrap_or_else(|| "-".into())
+    } else {
+        user.username
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("@{name}"))
+            .or_else(|| user.full_name.clone())
+            .unwrap_or_else(|| "-".into())
+    };
+    let group = user
+        .subscription_title
+        .as_deref()
+        .or(user.group_name.as_deref())
+        .unwrap_or("-");
+    let mut roles = Vec::new();
+    if user.is_admin {
+        roles.push("админ");
+    }
+    if user.is_editor {
+        roles.push("редактор");
+    }
+    let role_suffix = if roles.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", roles.join(", "))
+    };
+    let link = if user.platform == "vk" {
+        format!("https://vk.com/id{}", user.user_id)
+    } else if let Some(username) = user.username.as_deref().filter(|name| !name.is_empty()) {
+        format!("https://t.me/{username}")
+    } else {
+        format!("tg://user?id={}", user.user_id)
+    };
+    format!(
+        "• [{platform}] {name} | {nick} | {} | {group}{role_suffix}\n  {link}",
+        user.user_id
+    )
+}
+
+fn vk_users_message(users: &[UserRecord], page: usize, search_results: bool) -> String {
+    let total_pages = vk_total_pages(users.len());
+    let start = page * 20;
+    let end = (start + 20).min(users.len());
+    let mut lines = vec![
+        if search_results {
+            "Результаты поиска".to_string()
+        } else {
+            "Пользователи бота".to_string()
+        },
+        "───────────────────────────".into(),
+        "Формат: [платформа] Имя | Ник/ФИ | ID | Группа (роли)".into(),
+        format!(
+            "Страница {}/{} (всего: {}).",
+            page + 1,
+            total_pages,
+            users.len()
+        ),
+        "───────────────────────────".into(),
+    ];
+    lines.extend(users[start..end].iter().map(vk_user_line));
+    lines.join("\n")
+}
+
+fn vk_users_keyboard(page: usize, total_pages: usize, search_results: bool) -> Value {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut nav = Vec::new();
+    if page > 0 {
+        nav.push("Предыдущая страница".to_string());
+    }
+    if page + 1 < total_pages {
+        nav.push("Следующая страница".to_string());
+    }
+    if !nav.is_empty() {
+        rows.push(nav);
+    }
+    if search_results {
+        rows.push(vec!["Искать снова".into()]);
+        rows.push(vec!["Все пользователи".into()]);
+    } else {
+        rows.push(vec!["Поиск пользователя".into()]);
+    }
+    rows.push(vec!["Назад в админку".into()]);
+    crate::vk_engine::vk_text_keyboard_pub(&rows)
 }
 
 fn resolve_vk_group(context: &EngineContext<'_>, text: &str) -> Option<(i64, String)> {
@@ -1631,6 +1908,18 @@ fn vk_broadcast_keyboard(plat: &str, aud: &str) -> Value {
     json!({"one_time": false, "inline": false, "buttons": buttons})
 }
 
+pub fn vk_text_keyboard_pub(rows: &[Vec<String>]) -> Value {
+    let buttons: Vec<Vec<Value>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|label| json!({"action": {"type": "text", "label": label}, "color": "secondary"}))
+                .collect()
+        })
+        .collect();
+    json!({"one_time": false, "inline": false, "buttons": buttons})
+}
+
 pub fn vk_simple_keyboard(rows: &[&[&str]]) -> Value {
     let buttons: Vec<Vec<Value>> = rows
         .iter()
@@ -1680,7 +1969,8 @@ pub fn vk_admin_schedule_keyboard() -> Value {
 pub fn vk_admin_monitor_keyboard() -> Value {
     vk_simple_keyboard(&[
         &["Статус", "Ошибки за день"],
-        &["Статистика Mini App"],
+        &["Последнее изменение", "Информация по группам"],
+        &["Статистика по курсам", "Статистика Mini App"],
         &["Назад в админку"],
     ])
 }
@@ -1703,7 +1993,11 @@ pub fn vk_counter_sync_keyboard() -> Value {
 }
 
 pub fn vk_admin_people_keyboard() -> Value {
-    vk_simple_keyboard(&[&["Пользователи", "Разослать"], &["Назад в админку"]])
+    vk_simple_keyboard(&[
+        &["Пользователи", "Разослать"],
+        &["Тестовая рассылка"],
+        &["Назад в админку"],
+    ])
 }
 
 pub fn vk_admin_service_keyboard() -> Value {
@@ -2044,6 +2338,57 @@ mod tests {
             snap.content.days[0].lessons[0].subject,
             "Программирование на Rust"
         );
+    }
+
+    #[test]
+    fn vk_admin_users_search_and_monitor_screens_work() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        db.execute_batch(
+            "INSERT INTO users(platform,user_id,full_name,subscription_type,subscription_key,subscription_title,group_name,created_at,last_seen_at) VALUES
+             ('telegram',10,'Иван Студент','group','group:1','ИСП-25-1','ИСП-25-1','now','now'),
+             ('vk',20,'Пётр Студент','group','group:1','ИСП-25-1','ИСП-25-1','now','now'),
+             ('telegram',30,'Иванов Иван','teacher','teacher:1','Иванов И. И.','','now','now');",
+        )
+        .unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_vk_id = Some(777);
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = VkEngine::default();
+        let mut say = |text: &str| {
+            let update = json!({
+                "type": "message_new",
+                "object": {"message": {"peer_id": 777, "from_id": 777, "text": text}}
+            });
+            let tx = db.transaction().unwrap();
+            let actions = engine
+                .handle(&tx, &update, &context, "2026-11-09T12:00:00")
+                .unwrap()
+                .unwrap();
+            tx.commit().unwrap();
+            actions[0].payload["message"].as_str().unwrap().to_string()
+        };
+        let list = say("Пользователи");
+        assert!(list.contains("Пользователи бота"));
+        assert!(list.contains("Иван Студент"));
+        assert!(say("Поиск пользователя").contains("Пришли запрос"));
+        let found = say("иванов");
+        assert!(found.contains("Результаты поиска"));
+        assert!(found.contains("Иванов И. И."));
+        assert!(say("Все пользователи").contains("Пользователи бота"));
+        assert!(say("Последнее изменение").contains("изменений расписания пока не было"));
+        assert!(say("Статистика по курсам").contains("Статистика по курсам"));
+        assert!(say("Информация по группам").contains("Информация по учебным группам"));
     }
 
     #[test]

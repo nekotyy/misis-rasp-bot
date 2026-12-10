@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+﻿use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 use crate::database::{cleanup_database, list_all_users};
@@ -1723,7 +1723,7 @@ fn import_preview_keyboard() -> Value {
     ]})
 }
 
-fn format_daily_change_report(title: &str, rows: &[(String, String)]) -> String {
+pub(crate) fn format_daily_change_report(title: &str, rows: &[(String, String)]) -> String {
     let mut lines = vec![
         format!("<b>{title}</b>"),
         "───────────────────────────".into(),
@@ -1745,7 +1745,7 @@ fn format_daily_change_report(title: &str, rows: &[(String, String)]) -> String 
     lines.join("\n")
 }
 
-fn format_group_user_stats(rows: &[crate::database::GroupUserStat]) -> String {
+pub(crate) fn format_group_user_stats(rows: &[crate::database::GroupUserStat]) -> String {
     let mut lines = vec![
         "<b>Информация по учебным группам</b>".to_string(),
         "───────────────────────────".into(),
