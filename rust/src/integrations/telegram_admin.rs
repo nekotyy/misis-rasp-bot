@@ -35,6 +35,8 @@ pub struct AdminFlow {
     pub lesson_delete_one_drafts: HashMap<i64, Value>,
     pub awaiting_import_lessons: HashSet<i64>,
     pub import_lessons_drafts: HashMap<i64, Vec<crate::lesson_config::ImportedGroup>>,
+    pub awaiting_user_search: HashSet<i64>,
+    pub user_search_state: HashMap<i64, (String, String)>,
 }
 
 fn cleanup_utc(timestamp: f64) -> rusqlite::Result<String> {
@@ -81,6 +83,7 @@ impl AdminFlow {
                     || self.lesson_drafts.contains_key(&id)
                     || self.lesson_delete_drafts.contains_key(&id)
                     || self.lesson_delete_one_drafts.contains_key(&id)
+                    || self.awaiting_user_search.contains(&id)
                 {
                     return true;
                 }
@@ -100,6 +103,8 @@ impl AdminFlow {
             || self.lesson_delete_one_drafts.contains_key(&user_id)
             || self.awaiting_import_lessons.contains(&user_id)
             || self.import_lessons_drafts.contains_key(&user_id)
+            || self.awaiting_user_search.contains(&user_id)
+            || self.user_search_state.contains_key(&user_id)
     }
 
     pub fn reset_user(&mut self, user_id: i64) {
@@ -112,6 +117,8 @@ impl AdminFlow {
         self.lesson_delete_one_drafts.remove(&user_id);
         self.awaiting_import_lessons.remove(&user_id);
         self.import_lessons_drafts.remove(&user_id);
+        self.awaiting_user_search.remove(&user_id);
+        self.user_search_state.remove(&user_id);
     }
 
     pub fn handle(
@@ -235,6 +242,32 @@ impl AdminFlow {
                 }
                 if self.awaiting_import_lessons.contains(&user.user_id) && !text.starts_with('/') {
                     return self.handle_import_lessons_text(tx, chat_id, user, context, text, now);
+                }
+                if self.awaiting_user_search.contains(&user.user_id) && !text.starts_with('/') {
+                    self.awaiting_user_search.remove(&user.user_id);
+                    let query = text.trim().to_string();
+                    let users = list_all_users(tx)?;
+                    let matches: Vec<UserRecord> = users
+                        .into_iter()
+                        .filter(|candidate| user_matches_query(candidate, &query))
+                        .collect();
+                    if matches.is_empty() {
+                        let message = format!(
+                            "<b>Поиск пользователя</b>\n\nПо запросу <b>{}</b> ничего не найдено.",
+                            crate::format::escape_html(&query)
+                        );
+                        let kb = json!({
+                            "inline_keyboard": [
+                                [{"text": "Искать снова", "callback_data": "admin:users_search:kind_group"}],
+                                [{"text": "Все пользователи", "callback_data": "admin:users:kind_group:0"}]
+                            ]
+                        });
+                        return Ok(Some(vec![send_message(chat_id, &message, Some(kb))]));
+                    }
+                    self.user_search_state
+                        .insert(user.user_id, (query.clone(), "kind_group".into()));
+                    let (message, kb) = format_search_results(&matches, "kind_group", 0, &query);
+                    return Ok(Some(vec![send_message(chat_id, &message, Some(kb))]));
                 }
             }
 
@@ -497,48 +530,80 @@ impl AdminFlow {
         // Пользователи и пагинация
         if action == "users" || action.starts_with("users:") {
             let users = list_all_users(tx)?;
-            let parts: Vec<&str> = action.split(':').collect();
-            let (sort_mode, page) = match parts.as_slice() {
-                ["users", mode, page_str] => (*mode, page_str.parse::<usize>().unwrap_or(0)),
-                ["users", page_str] if page_str.chars().all(|c| c.is_ascii_digit()) => {
-                    ("all", page_str.parse::<usize>().unwrap_or(0))
-                }
-                _ => ("all", 0),
-            };
+            let (sort_mode, page) = users_sort_and_page(action);
+            let (text, kb) = format_all_users(&users, sort_mode, page);
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, &text, Some(kb)),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
 
-            let filtered_users: Vec<&UserRecord> = match sort_mode {
-                "tg" => users.iter().filter(|u| u.platform == "telegram").collect(),
-                "vk" => users.iter().filter(|u| u.platform == "vk").collect(),
-                "teacher" => users
-                    .iter()
-                    .filter(|u| u.subscription_type.as_deref() == Some("teacher"))
-                    .collect(),
-                "group" => users
-                    .iter()
-                    .filter(|u| u.subscription_type.as_deref() == Some("group"))
-                    .collect(),
-                _ => users.iter().collect(),
-            };
+        if action.starts_with("users_search:") {
+            let sort_mode = action
+                .strip_prefix("users_search:")
+                .filter(|mode| is_users_sort_mode(mode))
+                .unwrap_or("kind_group");
+            self.awaiting_user_search.insert(user.user_id);
+            self.user_search_state.remove(&user.user_id);
+            let text = "<b>Поиск пользователя</b>\n\nПришли запрос одним сообщением.\nПоддерживается поиск по айди, @username, имени, фамилии и названию группы.";
+            let kb = json!({
+                "inline_keyboard": [
+                    [{"text": "Назад к списку", "callback_data": format!("admin:users:{sort_mode}:0")}],
+                    [{"text": "« Назад в меню", "callback_data": "admin:back"}]
+                ]
+            });
+            return Ok(vec![
+                edit_or_send(chat_id, message_id, text, Some(kb)),
+                answer_callback(callback_id, None, false),
+            ]);
+        }
 
-            let page_size = 10;
-            let total_pages = filtered_users.len().div_ceil(page_size).max(1);
-            let current_page = page.min(total_pages - 1);
-            let start = current_page * page_size;
-            let end = (start + page_size).min(filtered_users.len());
-            let page_slice = if start < filtered_users.len() {
-                &filtered_users[start..end]
-            } else {
-                &[][..]
+        if action.starts_with("users_found:") {
+            self.awaiting_user_search.remove(&user.user_id);
+            let users_action = action.replacen("users_found", "users", 1);
+            let (sort_mode, page) = users_sort_and_page(&users_action);
+            let sort_mode = sort_mode.to_string();
+            let (sort_mode, page) = (sort_mode.as_str(), page);
+            let Some((query, _)) = self.user_search_state.get(&user.user_id).cloned() else {
+                let text =
+                    "<b>Поиск пользователя</b>\n\nПоиск уже неактуален. Запусти его еще раз.";
+                let kb = json!({
+                    "inline_keyboard": [
+                        [{"text": "Поиск", "callback_data": "admin:users_search:kind_group"}],
+                        [{"text": "Все пользователи", "callback_data": "admin:users:kind_group:0"}],
+                        [{"text": "« Назад в меню", "callback_data": "admin:back"}]
+                    ]
+                });
+                return Ok(vec![
+                    edit_or_send(chat_id, message_id, text, Some(kb)),
+                    answer_callback(callback_id, None, false),
+                ]);
             };
-
-            let text = format_users_page(
-                page_slice,
-                current_page,
-                total_pages,
-                filtered_users.len(),
-                sort_mode,
-            );
-            let kb = users_pagination_keyboard(current_page, total_pages, sort_mode);
+            self.user_search_state
+                .insert(user.user_id, (query.clone(), sort_mode.to_string()));
+            let users = list_all_users(tx)?;
+            let matches: Vec<&UserRecord> = users
+                .iter()
+                .filter(|candidate| user_matches_query(candidate, &query))
+                .collect();
+            if matches.is_empty() {
+                let text = format!(
+                    "<b>Поиск пользователя</b>\n\nПо запросу <b>{}</b> ничего не найдено.",
+                    crate::format::escape_html(&query)
+                );
+                let kb = json!({
+                    "inline_keyboard": [
+                        [{"text": "Искать снова", "callback_data": "admin:users_search:kind_group"}],
+                        [{"text": "Все пользователи", "callback_data": "admin:users:kind_group:0"}]
+                    ]
+                });
+                return Ok(vec![
+                    edit_or_send(chat_id, message_id, &text, Some(kb)),
+                    answer_callback(callback_id, None, false),
+                ]);
+            }
+            let owned: Vec<UserRecord> = matches.into_iter().cloned().collect();
+            let (text, kb) = format_search_results(&owned, sort_mode, page, &query);
             return Ok(vec![
                 edit_or_send(chat_id, message_id, &text, Some(kb)),
                 answer_callback(callback_id, None, false),
@@ -1855,44 +1920,298 @@ fn format_broadcast_preview(text: &str, plat: &str, aud: &str) -> String {
     .join("\n")
 }
 
-fn format_users_page(
-    users: &[&UserRecord],
+fn is_users_sort_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "kind_group" | "kind_teacher" | "platform_tg" | "platform_vk"
+    )
+}
+
+fn users_sort_and_page(action: &str) -> (&str, usize) {
+    let parts: Vec<&str> = action.split(':').collect();
+    if let Some(mode) = parts.get(1).filter(|mode| is_users_sort_mode(mode)) {
+        let page = parts
+            .get(2)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        (mode, page)
+    } else {
+        ("kind_group", 0)
+    }
+}
+
+fn platform_priority(user: &UserRecord) -> u8 {
+    if user.platform == "telegram" {
+        0
+    } else {
+        1
+    }
+}
+
+fn source_label(user: &UserRecord) -> String {
+    user.subscription_title
+        .as_deref()
+        .or(user.group_name.as_deref())
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+fn user_display_label(user: &UserRecord) -> String {
+    user.full_name
+        .as_deref()
+        .or(user.username.as_deref())
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+fn user_kind_priority(user: &UserRecord) -> u8 {
+    if user.subscription_type.as_deref() == Some("teacher") {
+        1
+    } else {
+        0
+    }
+}
+
+fn sort_admin_users<'a>(users: &'a [UserRecord], sort_mode: &str) -> Vec<&'a UserRecord> {
+    let mut result: Vec<&UserRecord> = users.iter().collect();
+    match sort_mode {
+        "platform_vk" => result.sort_by_key(|user| {
+            (
+                1 - platform_priority(user),
+                source_label(user),
+                user_display_label(user),
+                user.user_id,
+            )
+        }),
+        "platform_tg" => result.sort_by_key(|user| {
+            (
+                platform_priority(user),
+                source_label(user),
+                user_display_label(user),
+                user.user_id,
+            )
+        }),
+        "kind_teacher" => result.sort_by_key(|user| {
+            (
+                1 - user_kind_priority(user),
+                source_label(user),
+                platform_priority(user),
+                user_display_label(user),
+                user.user_id,
+            )
+        }),
+        _ => result.sort_by_key(|user| {
+            (
+                user_kind_priority(user),
+                source_label(user),
+                platform_priority(user),
+                user_display_label(user),
+                user.user_id,
+            )
+        }),
+    }
+    result
+}
+
+fn user_profile_link(user: &UserRecord) -> String {
+    if user.platform == "vk" {
+        format!("https://vk.com/id{}", user.user_id)
+    } else if let Some(username) = user.username.as_deref().filter(|name| !name.is_empty()) {
+        format!("https://t.me/{username}")
+    } else {
+        format!("tg://user?id={}", user.user_id)
+    }
+}
+
+fn format_user_row(user: &UserRecord) -> String {
+    let platform_label = if user.platform == "telegram" {
+        "tg"
+    } else {
+        user.platform.as_str()
+    };
+    let link = crate::format::escape_html(&user_profile_link(user));
+    let user_label = user.full_name.as_deref().unwrap_or("Без имени");
+    let nick = if user.platform == "vk" {
+        user.full_name.clone()
+    } else {
+        user.username
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("@{name}"))
+            .or_else(|| user.full_name.clone())
+    };
+    let nick_link = match nick.filter(|value| value != "-") {
+        Some(value) => format!(
+            "<a href=\"{link}\">{}</a>",
+            crate::format::escape_html(&value)
+        ),
+        None => "-".into(),
+    };
+    let id_link = format!("<a href=\"{link}\">{}</a>", user.user_id);
+    let group_label = user
+        .subscription_title
+        .as_deref()
+        .or(user.group_name.as_deref())
+        .unwrap_or("-");
+    let mut roles = Vec::new();
+    if user.is_admin {
+        roles.push("админ");
+    }
+    if user.is_editor {
+        roles.push("редактор");
+    }
+    let role_suffix = if roles.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", roles.join(", "))
+    };
+    format!(
+        "- {} | {} | {} | {} | {}{}",
+        crate::format::escape_html(platform_label),
+        crate::format::escape_html(user_label),
+        nick_link,
+        id_link,
+        crate::format::escape_html(group_label),
+        crate::format::escape_html(&role_suffix)
+    )
+}
+
+fn users_keyboard(page: usize, total_pages: usize, sort_mode: &str, search_results: bool) -> Value {
+    let prefix = if search_results {
+        "admin:users_found"
+    } else {
+        "admin:users"
+    };
+    let mut rows: Vec<Value> = Vec::new();
+    let mut nav = Vec::new();
+    if page > 0 {
+        nav.push(
+            json!({"text": "<", "callback_data": format!("{prefix}:{sort_mode}:{}", page - 1)}),
+        );
+    }
+    if page + 1 < total_pages {
+        nav.push(
+            json!({"text": ">", "callback_data": format!("{prefix}:{sort_mode}:{}", page + 1)}),
+        );
+    }
+    if !nav.is_empty() {
+        rows.push(Value::Array(nav));
+    }
+    rows.push(
+        json!([{"text": "Поиск", "callback_data": format!("admin:users_search:{sort_mode}")}]),
+    );
+    let (next_kind, next_platform) = match sort_mode {
+        "platform_vk" => ("kind_teacher", "platform_tg"),
+        "platform_tg" => ("kind_teacher", "platform_vk"),
+        "kind_teacher" => ("kind_group", "platform_vk"),
+        _ => ("kind_teacher", "platform_vk"),
+    };
+    let kind_label = if next_kind == "kind_teacher" {
+        "Сначала преподы"
+    } else {
+        "Сначала группы"
+    };
+    let platform_label = if next_platform == "platform_vk" {
+        "Сначала VK"
+    } else {
+        "Сначала TG"
+    };
+    rows.push(json!([{"text": kind_label, "callback_data": format!("{prefix}:{next_kind}:0")}]));
+    rows.push(
+        json!([{"text": platform_label, "callback_data": format!("{prefix}:{next_platform}:0")}]),
+    );
+    if search_results {
+        rows.push(
+            json!([{"text": "Все пользователи", "callback_data": "admin:users:kind_group:0"}]),
+        );
+    }
+    rows.push(json!([{"text": "Назад в админку", "callback_data": "admin:back"}]));
+    json!({"inline_keyboard": rows})
+}
+
+fn format_all_users(users: &[UserRecord], sort_mode: &str, page: usize) -> (String, Value) {
+    if users.is_empty() {
+        return (
+            "<b>Пользователи</b>\n\nПока никто не зарегистрирован.".into(),
+            users_keyboard(0, 1, sort_mode, false),
+        );
+    }
+    let sorted = sort_admin_users(users, sort_mode);
+    let rows: Vec<String> = sorted.iter().map(|user| format_user_row(user)).collect();
+    const PAGE_SIZE: usize = 20;
+    let total_pages = rows.len().div_ceil(PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * PAGE_SIZE;
+    let end = (start + PAGE_SIZE).min(rows.len());
+    let mut lines = vec![
+        "<b>Пользователи</b>".to_string(),
+        String::new(),
+        "Формат: платформа | юзер | ник/ФИ | айди | группа (роли)".into(),
+        String::new(),
+        format!("Страница {}/{}", page + 1, total_pages),
+        String::new(),
+    ];
+    lines.extend(rows[start..end].iter().cloned());
+    (
+        lines.join("\n"),
+        users_keyboard(page, total_pages, sort_mode, false),
+    )
+}
+
+fn format_search_results(
+    users: &[UserRecord],
+    sort_mode: &str,
     page: usize,
-    total_pages: usize,
-    total_count: usize,
-    filter: &str,
-) -> String {
+    query: &str,
+) -> (String, Value) {
+    let sorted = sort_admin_users(users, sort_mode);
+    let rows: Vec<String> = sorted.iter().map(|user| format_user_row(user)).collect();
+    const PAGE_SIZE: usize = 20;
+    let total_pages = rows.len().div_ceil(PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * PAGE_SIZE;
+    let end = (start + PAGE_SIZE).min(rows.len());
     let mut lines = vec![
         format!(
-            "<b>Список пользователей</b> ({filter})\n───────────────────────────\nВсего: <b>{total_count}</b> | Стр. <b>{}</b> из <b>{total_pages}</b>\n",
-            page + 1
-        )
+            "<b>Результаты поиска: {}</b>",
+            crate::format::escape_html(query)
+        ),
+        "───────────────────────────".into(),
+        "Формат: <code>[платформа] | Имя | Ник/ФИ | ID | Группа (роли)</code>.".into(),
+        format!("• Найдено пользователей: <b>{}</b>.", rows.len()),
+        format!(
+            "• Страница: <b>{}/{total_pages}</b> (всего: <b>{}</b>).",
+            page + 1,
+            rows.len()
+        ),
+        "───────────────────────────".into(),
     ];
-    if users.is_empty() {
+    if rows.is_empty() {
         lines.push("Пользователи не найдены.".into());
     } else {
-        for (i, u) in users.iter().enumerate() {
-            let plat = if u.platform == "telegram" { "TG" } else { "VK" };
-            let name = u
-                .full_name
-                .as_deref()
-                .or(u.username.as_deref())
-                .unwrap_or("Без имени");
-            let sub = u
-                .subscription_title
-                .as_deref()
-                .or(u.group_name.as_deref())
-                .unwrap_or("—");
-            lines.push(format!(
-                "{}. [{plat}] <b>{}</b> (ID: <code>{}</code>) — <i>{}</i>",
-                i + 1 + page * 10,
-                crate::format::escape_html(name),
-                u.user_id,
-                crate::format::escape_html(sub)
-            ));
-        }
+        lines.extend(rows[start..end].iter().cloned());
     }
-    lines.join("\n")
+    (
+        lines.join("\n"),
+        users_keyboard(page, total_pages, sort_mode, true),
+    )
+}
+
+fn user_matches_query(user: &UserRecord, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    [
+        user.platform.as_str(),
+        user.username.as_deref().unwrap_or(""),
+        user.full_name.as_deref().unwrap_or(""),
+        user.subscription_title.as_deref().unwrap_or(""),
+        user.group_name.as_deref().unwrap_or(""),
+    ]
+    .iter()
+    .any(|value| value.to_lowercase().contains(&query))
+        || user.user_id.to_string().contains(&query)
 }
 
 pub fn admin_main_keyboard() -> Value {
@@ -2083,34 +2402,6 @@ fn broadcast_preview_keyboard(plat: &str, aud: &str) -> Value {
             [{"text": "Отменить", "callback_data": "admin:broadcast_cancel"}]
         ]
     })
-}
-
-fn users_pagination_keyboard(page: usize, total_pages: usize, filter: &str) -> Value {
-    let mut nav_row = Vec::new();
-    if page > 0 {
-        nav_row.push(
-            json!({"text": "<", "callback_data": format!("admin:users:{filter}:{}", page - 1)}),
-        );
-    }
-    if page + 1 < total_pages {
-        nav_row.push(
-            json!({"text": ">", "callback_data": format!("admin:users:{filter}:{}", page + 1)}),
-        );
-    }
-
-    let mut rows = vec![vec![
-        json!({"text": if filter == "all" { "[x] Все" } else { "Все" }, "callback_data": "admin:users:all:0"}),
-        json!({"text": if filter == "tg" { "[x] TG" } else { "TG" }, "callback_data": "admin:users:tg:0"}),
-        json!({"text": if filter == "vk" { "[x] VK" } else { "VK" }, "callback_data": "admin:users:vk:0"}),
-    ]];
-    if !nav_row.is_empty() {
-        rows.push(nav_row);
-    }
-    rows.push(vec![
-        json!({"text": "Назад в админку", "callback_data": "admin:back"}),
-    ]);
-
-    json!({"inline_keyboard": rows})
 }
 
 fn send_message(chat_id: i64, text: &str, reply_markup: Option<Value>) -> BotAction {
@@ -2319,7 +2610,7 @@ mod tests {
         let row5 = crate::outbox::get(&db, "telegram-update:605:0")
             .unwrap()
             .unwrap();
-        assert!(row5.payload_json.contains("Список пользователей"));
+        assert!(row5.payload_json.contains("Пользователи"));
     }
 
     #[test]
@@ -2447,6 +2738,76 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(queued.payload_json.contains("поставлен в очередь"));
+    }
+
+    #[test]
+    fn users_search_and_sort_modes_follow_python() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        db.execute_batch(
+            "INSERT INTO users(platform,user_id,full_name,subscription_type,subscription_key,subscription_title,group_name,created_at,last_seen_at) VALUES
+             ('telegram',10,'Иван Студент','group','group:1','ИСП-25-1','ИСП-25-1','now','now'),
+             ('vk',20,'Пётр Студент','group','group:1','ИСП-25-1','ИСП-25-1','now','now'),
+             ('telegram',30,'Иванов Иван','teacher','teacher:1','Иванов И. И.','','now','now');",
+        )
+        .unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_telegram_ids = vec![999];
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = TelegramEngine::default();
+        assert!(matches!(
+            send_callback(
+                &mut db,
+                &mut engine,
+                &context,
+                601,
+                "admin:users_search:kind_group"
+            ),
+            HandleOutcome::Handled
+        ));
+        let update = json!({"update_id":602,"message":{"message_id":2,"chat":{"id":999,"type":"private"},"from":{"id":999},"text":"иванов"}});
+        engine.handle(&mut db, &update, &context).unwrap();
+        let results = crate::outbox::get(&db, "telegram-update:602:0")
+            .unwrap()
+            .unwrap();
+        assert!(results.payload_json.contains("Результаты поиска: иванов"));
+        assert!(results.payload_json.contains("Иванов И. И."));
+        assert!(!results.payload_json.contains("Пётр Студент"));
+        assert!(matches!(
+            send_callback(
+                &mut db,
+                &mut engine,
+                &context,
+                603,
+                "admin:users_found:kind_group:0"
+            ),
+            HandleOutcome::Handled
+        ));
+        assert!(matches!(
+            send_callback(
+                &mut db,
+                &mut engine,
+                &context,
+                604,
+                "admin:users:kind_teacher:0"
+            ),
+            HandleOutcome::Handled
+        ));
+        let list = crate::outbox::get(&db, "telegram-update:604:0")
+            .unwrap()
+            .unwrap();
+        assert!(list.payload_json.contains("Сначала группы"));
+        assert!(list.payload_json.contains("Сначала VK"));
     }
 
     #[test]
