@@ -1,4 +1,4 @@
-use misis_rasp_core::{
+﻿use misis_rasp_core::{
     config::Settings,
     database,
     notification::ApiTransport,
@@ -50,7 +50,7 @@ async fn event_is_stored_before_checkpoint_advances() {
     let mut runtime = VkRuntime::new(poll);
     let settings = Settings::from_map(&Default::default()).unwrap();
 
-    let result = vk_runtime::poll_once(&mut runtime, &api, &db, &settings)
+    let result = vk_runtime::poll_once(&mut runtime, &api, &db, &settings, None)
         .await
         .unwrap();
     assert_eq!(result.processed, 1);
@@ -87,7 +87,7 @@ async fn write_failure_keeps_checkpoint_and_redelivers_event() {
     let mut runtime = VkRuntime::new(poll);
     let settings = Settings::from_map(&Default::default()).unwrap();
 
-    let result = vk_runtime::poll_once(&mut runtime, &api, &db, &settings).await;
+    let result = vk_runtime::poll_once(&mut runtime, &api, &db, &settings, None).await;
     assert!(result.is_err());
     // Позиция осталась на стартовом значении: событие придёт повторно.
     assert_eq!(

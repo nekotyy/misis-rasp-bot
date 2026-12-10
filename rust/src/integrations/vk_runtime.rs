@@ -4,6 +4,7 @@
 use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::HashMap;
 use tokio::sync::{watch, Mutex};
 
 use crate::{
@@ -11,12 +12,166 @@ use crate::{
     database,
     group_catalog::{load_groups, GroupCatalog},
     notification::{ApiTransport, DeliveryFailure},
+    parser::ScheduleParser,
     search::{load_targets, SearchCatalog},
     telegram_engine::EngineContext,
     telegram_ui::BotAction,
-    vk_engine::VkEngine,
+    vk_engine::{VkEngine, VkPrepared},
     vk_poll::{Deduplicator, PollResult, VkLongPoll},
 };
+
+#[derive(Clone, Copy)]
+enum SchedulePrep {
+    Snapshot,
+    Variant {
+        date: chrono::NaiveDate,
+        variant: u8,
+    },
+}
+
+fn schedule_prep(update: &Value) -> Option<(i64, SchedulePrep)> {
+    let message = update
+        .get("object")
+        .and_then(|object| object.get("message").or(Some(object)))?;
+    let peer_id = message.get("peer_id").and_then(Value::as_i64)?;
+    let from_id = message.get("from_id").and_then(Value::as_i64)?;
+    let actor = if peer_id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
+        peer_id
+    } else {
+        from_id
+    };
+    let text = message
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let payload = message.get("payload").and_then(Value::as_str);
+    let cmd = payload
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get("cmd")
+                .and_then(Value::as_str)
+                .map(str::to_lowercase)
+        });
+    let effective = cmd.as_deref().unwrap_or(text.as_str());
+    let snapshot = matches!(
+        effective,
+        "schedule:today"
+            | "schedule:tomorrow"
+            | "schedule:after"
+            | "расписание на сегодня"
+            | "расписание сегодня"
+            | "сегодня"
+            | "расписание на завтра"
+            | "расписание завтра"
+            | "завтра"
+            | "расписание на 2 дня"
+            | "послезавтра"
+    );
+    if snapshot {
+        return Some((actor, SchedulePrep::Snapshot));
+    }
+    for (prefix, variant) in [
+        ("числитель на ", 1_u8),
+        ("знаменатель на ", 2_u8),
+        ("актуальное на ", 0_u8),
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            if variant == 0 {
+                return None;
+            }
+            let date = chrono::NaiveDate::parse_from_str(rest.trim(), "%d.%m.%Y").ok()?;
+            return Some((actor, SchedulePrep::Variant { date, variant }));
+        }
+    }
+    None
+}
+
+fn university_url(user: &crate::UserRecord, parser: &ScheduleParser) -> Option<String> {
+    if user.schedule_id.is_some_and(|id| id < 0) {
+        return parser.build_schedule_url(user.schedule_id.unwrap()).ok();
+    }
+    user.subscription_url
+        .as_deref()
+        .filter(|url| crate::sources::university_kind(url).is_some())
+        .map(str::to_string)
+}
+
+/// Скачивает снимок подписки и варианты недели до открытия транзакции:
+/// сеть не должна держать SQLite.
+async fn prepare_schedules(
+    db: &Mutex<Connection>,
+    settings: &Settings,
+    parser: Option<&ScheduleParser>,
+    updates: &[Value],
+    now: chrono::NaiveDateTime,
+) -> HashMap<i64, VkPrepared> {
+    let Some(parser) = parser else {
+        return HashMap::new();
+    };
+    let mut requests: HashMap<i64, Vec<SchedulePrep>> = HashMap::new();
+    for update in updates {
+        if let Some((actor, prep)) = schedule_prep(update) {
+            requests.entry(actor).or_default().push(prep);
+        }
+    }
+    if requests.is_empty() {
+        return HashMap::new();
+    }
+    let users: HashMap<i64, crate::UserRecord> = {
+        let db = db.lock().await;
+        let mut users = HashMap::new();
+        for actor in requests.keys() {
+            if let Ok(Some(user)) = database::get_user(&db, "vk", *actor) {
+                users.insert(*actor, user);
+            }
+        }
+        users
+    };
+    let Ok(conn) = database::connect_existing(&settings.database_path) else {
+        return HashMap::new();
+    };
+    let mut prepared: HashMap<i64, VkPrepared> = HashMap::new();
+    for (actor, preps) in requests {
+        let Some(user) = users.get(&actor) else {
+            continue;
+        };
+        let entry = prepared.entry(actor).or_default();
+        for prep in preps {
+            match prep {
+                SchedulePrep::Snapshot => {
+                    if let Ok(Some(snapshot)) =
+                        crate::snapshot_resolver::resolve(&conn, parser, user, now).await
+                    {
+                        entry.snapshot = Some(snapshot);
+                    }
+                }
+                SchedulePrep::Variant { date, variant } => {
+                    let Some(url) = university_url(user, parser) else {
+                        continue;
+                    };
+                    if let Ok(snapshot) = parser.parse_university_variant(&url, variant, date).await
+                    {
+                        if let Some(day) = snapshot
+                            .days
+                            .into_iter()
+                            // День варианта недели должен совпадать с датой кнопки.
+                            .find(|day| day.date_iso == date.to_string())
+                        {
+                            entry.variant_days.insert(
+                                VkPrepared::variant_key(&date.to_string(), variant as i64),
+                                day,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    prepared
+}
 
 /// Номер сообщества берётся у самого токена: отдельная настройка не нужна и
 /// не может разойтись с ботом, который отвечает пользователям.
@@ -119,6 +274,7 @@ pub async fn poll_once(
     api: &ApiTransport,
     db: &Mutex<Connection>,
     settings: &Settings,
+    parser: Option<&ScheduleParser>,
 ) -> Result<VkPollResult, VkPollError> {
     let batch = runtime
         .poll
@@ -149,10 +305,11 @@ pub async fn poll_once(
                 "invalid APP_TIMEZONE",
             )))
         })?;
-        let mut db = db.lock().await;
         let now = Utc::now();
         let now_naive = now.with_timezone(&timezone).naive_local();
         let now_text = now_naive.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let prepared = prepare_schedules(db, settings, parser, &updates, now_naive).await;
+        let mut db = db.lock().await;
         let groups = GroupCatalog::new(load_groups(&db).map_err(VkPollError::Database)?);
         let teachers = load_targets(&db, "teacher").map_err(VkPollError::Database)?;
         let audiences = load_targets(&db, "audience").map_err(VkPollError::Database)?;
@@ -182,7 +339,26 @@ pub async fn poll_once(
                 .unwrap_or_else(|| format!("batch-{ts}-{processed}"));
             let actions = runtime
                 .engine
-                .handle(&tx, update, &context, &now_text)
+                .handle_with_prepared(
+                    &tx,
+                    update,
+                    &context,
+                    &now_text,
+                    update
+                        .pointer("/object/message/peer_id")
+                        .and_then(Value::as_i64)
+                        .map(|peer_id| {
+                            if peer_id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
+                                peer_id
+                            } else {
+                                update
+                                    .pointer("/object/message/from_id")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(peer_id)
+                            }
+                        })
+                        .and_then(|actor| prepared.get(&actor)),
+                )
                 .map_err(VkPollError::Handler)?;
             if let Some(actions) = actions {
                 enqueue_actions(&tx, &key, &actions, context.timestamp)
@@ -222,6 +398,7 @@ pub async fn run_until_shutdown(
     api: &ApiTransport,
     db: &Mutex<Connection>,
     settings: &Settings,
+    parser: Option<&ScheduleParser>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> VkRuntimeStop {
     let mut retry_seconds = 1_u64;
@@ -234,7 +411,7 @@ pub async fn run_until_shutdown(
                 if changed.is_err() || *shutdown.borrow() { return VkRuntimeStop::Shutdown; }
                 continue;
             }
-            result = poll_once(runtime, api, db, settings) => result,
+            result = poll_once(runtime, api, db, settings, parser) => result,
         };
         let delay = match result {
             Ok(result) => {

@@ -431,7 +431,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut runtime = VkRuntime::new(poll);
                         loop {
                             let reason = vk_runtime::run_until_shutdown(
-                                &mut runtime, &api, &db, &settings, &mut shutdown,
+                                &mut runtime, &api, &db, &settings, Some(&parser), &mut shutdown,
                             )
                             .await;
                             if reason == vk_runtime::VkRuntimeStop::Shutdown {

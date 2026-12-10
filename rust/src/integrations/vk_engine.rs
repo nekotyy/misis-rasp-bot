@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+﻿use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -32,6 +32,22 @@ pub struct VkEngine {
     pub admin_target_id: Option<i64>,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct VkPrepared {
+    pub snapshot: Option<crate::ScheduleSnapshot>,
+    pub variant_days: HashMap<String, crate::DaySchedule>,
+}
+
+impl VkPrepared {
+    pub fn variant_key(date_iso: &str, variant: i64) -> String {
+        format!("{date_iso}:{variant}")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.snapshot.is_none() && self.variant_days.is_empty()
+    }
+}
+
 impl VkEngine {
     pub fn handle(
         &mut self,
@@ -40,9 +56,22 @@ impl VkEngine {
         context: &EngineContext<'_>,
         now: &str,
     ) -> Result<Option<Vec<BotAction>>, Box<dyn std::error::Error>> {
+        self.handle_with_prepared(tx, update, context, now, None)
+    }
+
+    /// `prepared` заполняется приёмником: снимок подписки и варианты недели
+    /// скачиваются вне транзакции, чтобы сеть не держала SQLite.
+    pub fn handle_with_prepared(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        update: &Value,
+        context: &EngineContext<'_>,
+        now: &str,
+        prepared: Option<&VkPrepared>,
+    ) -> Result<Option<Vec<BotAction>>, Box<dyn std::error::Error>> {
         let event_type = update.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
-            "message_new" => self.handle_message_new(tx, update, context, now),
+            "message_new" => self.handle_message_new(tx, update, context, now, prepared),
             "message_event" => self.handle_message_event(tx, update, context, now),
             _ => Ok(None),
         }
@@ -54,6 +83,7 @@ impl VkEngine {
         update: &Value,
         context: &EngineContext<'_>,
         now: &str,
+        prepared: Option<&VkPrepared>,
     ) -> Result<Option<Vec<BotAction>>, Box<dyn std::error::Error>> {
         let object = update.get("object").and_then(Value::as_object);
         let message = object
@@ -815,19 +845,27 @@ impl VkEngine {
             return Ok(Some(vec![vk_send_message(peer_id, group_prompt(), None)]));
         }
 
-        let snapshot = if let (Some(key), Some(title)) = (
-            user.subscription_key.as_deref(),
-            user.subscription_title.as_deref(),
-        ) {
-            if key.is_empty() || title.is_empty() {
-                None
-            } else {
-                latest_snapshot(tx, "current", user.schedule_id, Some(key))?.map(|row| row.content)
-            }
-        } else {
-            None
-        };
+        let snapshot = prepared
+            .and_then(|prepared| prepared.snapshot.clone())
+            .or_else(|| {
+                if let (Some(key), Some(title)) = (
+                    user.subscription_key.as_deref(),
+                    user.subscription_title.as_deref(),
+                ) {
+                    if key.is_empty() || title.is_empty() {
+                        None
+                    } else {
+                        latest_snapshot(tx, "current", user.schedule_id, Some(key))
+                            .ok()
+                            .flatten()
+                            .map(|row| row.content)
+                    }
+                } else {
+                    None
+                }
+            });
         let university = crate::subgroups::is_university_group(Some(&user));
+        let university_url = university_subscription(&user);
 
         // 3. Меню расписания по /rasp и кнопке «Расписание».
         if matches!(normalized.as_str(), "/rasp" | "расписание") {
@@ -876,7 +914,7 @@ impl VkEngine {
                 today,
                 university,
             );
-            let kb = vk_main_keyboard(Some(&user));
+            let kb = vk_schedule_keyboard_for(university_url.then_some(today));
             return Ok(Some(vec![vk_send_message(peer_id, &screen.text, Some(kb))]));
         }
 
@@ -884,15 +922,16 @@ impl VkEngine {
             cmd,
             "schedule:tomorrow" | "расписание на завтра" | "завтра" | "расписание завтра"
         ) {
-            let tomorrow = context.now.date() + chrono::Duration::days(1);
+            let today = context.now.date();
             let screen = crate::telegram_ui::schedule_screen(
                 "tomorrow",
                 snapshot.as_ref(),
                 Some(&user),
-                tomorrow,
+                today,
                 university,
             );
-            let kb = vk_main_keyboard(Some(&user));
+            let kb =
+                vk_schedule_keyboard_for(university_url.then(|| today + chrono::Duration::days(1)));
             return Ok(Some(vec![vk_send_message(peer_id, &screen.text, Some(kb))]));
         }
 
@@ -900,16 +939,64 @@ impl VkEngine {
             cmd,
             "schedule:after" | "расписание на 2 дня" | "послезавтра"
         ) {
-            let day_after = context.now.date() + chrono::Duration::days(2);
+            let today = context.now.date();
             let screen = crate::telegram_ui::schedule_screen(
                 "day_after",
                 snapshot.as_ref(),
                 Some(&user),
-                day_after,
+                today,
                 university,
             );
-            let kb = vk_main_keyboard(Some(&user));
+            let kb =
+                vk_schedule_keyboard_for(university_url.then(|| today + chrono::Duration::days(2)));
             return Ok(Some(vec![vk_send_message(peer_id, &screen.text, Some(kb))]));
+        }
+
+        // Варианты недели для университета: день уже скачан приёмником.
+        if let Some(rest) = normalized
+            .strip_prefix("числитель на ")
+            .or_else(|| normalized.strip_prefix("знаменатель на "))
+            .or_else(|| normalized.strip_prefix("актуальное на "))
+        {
+            let variant = if normalized.starts_with("числитель") {
+                Some(1)
+            } else if normalized.starts_with("знаменатель") {
+                Some(2)
+            } else {
+                None
+            };
+            let date = chrono::NaiveDate::parse_from_str(rest.trim(), "%d.%m.%Y").ok();
+            let day = date.and_then(|date| {
+                let date_iso = date.to_string();
+                match variant {
+                    Some(variant) => prepared.and_then(|prepared| {
+                        prepared
+                            .variant_days
+                            .get(&VkPrepared::variant_key(&date_iso, variant))
+                            .cloned()
+                    }),
+                    None => snapshot.as_ref().and_then(|snapshot| {
+                        snapshot
+                            .days
+                            .iter()
+                            .find(|day| day.date_iso == date_iso)
+                            .cloned()
+                    }),
+                }
+            });
+            let kb = vk_schedule_keyboard_for(date);
+            return Ok(Some(vec![vk_send_message(
+                peer_id,
+                &match day {
+                    Some(day) => {
+                        let subgroup = crate::subgroups::personal_subgroup(Some(&user))
+                            .and_then(|n| u32::try_from(n).ok());
+                        crate::format::format_day(&day, subgroup, false, context.now.date())
+                    }
+                    None => "Не удалось загрузить вариант расписания. Попробуй позже.".to_string(),
+                },
+                Some(kb),
+            )]));
         }
 
         if matches!(cmd, "bells" | "расписание звонков" | "звонки") {
@@ -2218,14 +2305,28 @@ fn text_button(label: &str, color: &str) -> Value {
 
 /// Меню расписания: те же кнопки, что в Python `schedule_keyboard()`.
 pub fn vk_schedule_keyboard() -> Value {
-    vk_simple_keyboard(&[
-        &["Расписание на сегодня"],
-        &["Расписание на завтра"],
-        &["Расписание на 2 дня"],
-        &["Расписание звонков"],
-        &["Найти расписание"],
-        &["Назад в меню"],
-    ])
+    vk_schedule_keyboard_for(None)
+}
+
+pub fn vk_schedule_keyboard_for(date: Option<chrono::NaiveDate>) -> Value {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    if let Some(date) = date {
+        let label = date.format("%d.%m.%Y").to_string();
+        rows.push(vec![
+            format!("Числитель на {label}"),
+            format!("Знаменатель на {label}"),
+        ]);
+        rows.push(vec![format!("Актуальное на {label}")]);
+    }
+    rows.extend([
+        vec!["Расписание на сегодня".to_string()],
+        vec!["Расписание на завтра".to_string()],
+        vec!["Расписание на 2 дня".to_string()],
+        vec!["Расписание звонков".to_string()],
+        vec!["Найти расписание".to_string()],
+        vec!["Назад в меню".to_string()],
+    ]);
+    vk_text_keyboard_pub(&rows)
 }
 
 pub fn vk_settings_keyboard(user: &UserRecord) -> Value {
@@ -2848,6 +2949,87 @@ mod tests {
         assert!(say("Последнее изменение").contains("изменений расписания пока не было"));
         assert!(say("Статистика по курсам").contains("Статистика по курсам"));
         assert!(say("Информация по группам").contains("Информация по учебным группам"));
+    }
+
+    #[test]
+    fn vk_university_schedule_uses_prepared_snapshot_and_variant() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        crate::admin_tasks::ensure_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO users(platform,user_id,subscription_type,subscription_key,subscription_title,group_name,schedule_id,created_at,last_seen_at) VALUES ('vk',555,'group','group:-5','Университет','Университет',-5,'now','now')",
+            [],
+        )
+        .unwrap();
+        let settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 12, 10)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let day = |subject: &str| crate::DaySchedule {
+            date_label: "10 декабря".into(),
+            date_iso: "2026-12-10".into(),
+            week_variant: Some(2),
+            current_week_variant: Some(2),
+            lessons: vec![crate::Lesson {
+                number: 1,
+                subject: subject.into(),
+                teacher: "Спицына О. И.".into(),
+                classroom: "305".into(),
+            }],
+        };
+        let prepared = VkPrepared {
+            snapshot: Some(crate::ScheduleSnapshot {
+                group_name: "Университет".into(),
+                fetched_at: "2026-12-10T10:00:00".into(),
+                days: vec![day("Актуальная пара")],
+            }),
+            variant_days: HashMap::from([(
+                VkPrepared::variant_key("2026-12-10", 1),
+                day("Числитель пара"),
+            )]),
+        };
+        let mut engine = VkEngine::default();
+        let mut say = |text: &str| {
+            let update = json!({
+                "type": "message_new",
+                "object": {"message": {"peer_id": 555, "from_id": 555, "conversation_message_id": 1, "text": text}}
+            });
+            let tx = db.transaction().unwrap();
+            let actions = engine
+                .handle_with_prepared(
+                    &tx,
+                    &update,
+                    &context,
+                    "2026-12-10T12:00:00",
+                    Some(&prepared),
+                )
+                .unwrap()
+                .unwrap();
+            tx.commit().unwrap();
+            actions
+        };
+        let today = say("Расписание на сегодня");
+        let text = today[0].payload["message"].as_str().unwrap();
+        assert!(text.contains("Актуальная пара"), "{text}");
+        let keyboard = today[0].payload["keyboard"].as_str().unwrap();
+        assert!(keyboard.contains("Числитель на 10.12.2026"), "{keyboard}");
+        assert!(keyboard.contains("Актуальное на 10.12.2026"), "{keyboard}");
+        let variant = say("Числитель на 10.12.2026");
+        let text = variant[0].payload["message"].as_str().unwrap();
+        assert!(text.contains("Числитель пара"), "{text}");
+        let error = say("Знаменатель на 10.12.2026");
+        assert!(error[0].payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("Не удалось загрузить вариант расписания"));
     }
 
     #[test]
