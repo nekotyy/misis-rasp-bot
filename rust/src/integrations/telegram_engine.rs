@@ -20,6 +20,8 @@ pub struct TelegramEngine {
     report: crate::telegram_report::ReportFlow,
     donate: crate::telegram_donate::DonateFlow,
     admin: crate::telegram_admin::AdminFlow,
+    recent: std::collections::HashMap<(String, i64), std::collections::VecDeque<String>>,
+    pub awaiting_owner_reply: std::collections::HashMap<i64, (String, i64)>,
 }
 pub struct EngineContext<'a> {
     pub settings: &'a crate::config::Settings,
@@ -125,6 +127,23 @@ impl TelegramEngine {
         let Some(user) = actor else {
             return Ok(HandleOutcome::Unsupported);
         };
+        if update.pointer("/message/chat/type").and_then(Value::as_str) == Some("private") {
+            if let Some(message) = update.get("message") {
+                let from_id = message
+                    .pointer("/from/id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let is_admin = context.settings.admin_telegram_ids.contains(&from_id)
+                    || context
+                        .settings
+                        .limited_admin_telegram_ids
+                        .contains(&from_id)
+                    || user.is_admin;
+                if !is_admin && from_id != 0 {
+                    record_recent(&mut self.recent, from_id, message);
+                }
+            }
+        }
         if let Some(id) = reset_user {
             selection.reset_user(id);
             if let Some(search) = search.as_mut() {
@@ -302,32 +321,48 @@ impl TelegramEngine {
                     .and_then(Value::as_str)
                     .is_some_and(|text| !text.starts_with('/'))
         }) {
-            if message.pointer("/reply_to_message").is_some() {
-                return Ok(HandleOutcome::Unsupported);
+            let forwarded = owner_forward_actions(&self.recent, update, context.settings);
+            if message.pointer("/reply_to_message").is_some()
+                || message.pointer("/forward_origin").is_some()
+            {
+                if forwarded.is_empty() {
+                    return Ok(HandleOutcome::Unsupported);
+                }
+                forwarded
+            } else {
+                let Some(chat) = message.pointer("/chat/id").and_then(Value::as_i64) else {
+                    return Ok(HandleOutcome::Unsupported);
+                };
+                let week = crate::telegram_ui::snapshot_current_week(
+                    snapshot.as_ref(),
+                    context.now.date(),
+                );
+                let mut actions = forwarded;
+                actions.push(BotAction {
+                    method: "sendMessage".into(),
+                    payload: serde_json::json!({"chat_id":chat,"text":crate::telegram_ui::welcome_text(Some(&user),week,university),"parse_mode":"HTML","reply_markup":crate::telegram_ui::start_keyboard(Some(&user))}),
+                });
+                actions
             }
-            let Some(chat) = message.pointer("/chat/id").and_then(Value::as_i64) else {
-                return Ok(HandleOutcome::Unsupported);
-            };
-            let week =
-                crate::telegram_ui::snapshot_current_week(snapshot.as_ref(), context.now.date());
-            vec![BotAction {
-                method: "sendMessage".into(),
-                payload: serde_json::json!({"chat_id":chat,"text":crate::telegram_ui::welcome_text(Some(&user),week,university),"parse_mode":"HTML","reply_markup":crate::telegram_ui::start_keyboard(Some(&user))}),
-            }]
         } else {
-            let Some(actions) = crate::telegram_ui::route_stateful_in_transaction(
-                &tx,
-                update,
-                snapshot.as_ref(),
-                context.now.date(),
-                university,
-                &context.settings.miniapp_url,
-                &now,
-            )?
-            else {
-                return Ok(HandleOutcome::Unsupported);
-            };
-            actions
+            let forwarded = owner_forward_actions(&self.recent, update, context.settings);
+            if !forwarded.is_empty() {
+                forwarded
+            } else {
+                let Some(actions) = crate::telegram_ui::route_stateful_in_transaction(
+                    &tx,
+                    update,
+                    snapshot.as_ref(),
+                    context.now.date(),
+                    university,
+                    &context.settings.miniapp_url,
+                    &now,
+                )?
+                else {
+                    return Ok(HandleOutcome::Unsupported);
+                };
+                actions
+            }
         };
         enqueue_actions_in_transaction(&tx, update_id, &actions, context.timestamp)?;
         tx.execute(
@@ -539,6 +574,108 @@ pub async fn process_poll_updates(
 ) -> Result<PollOutcome, PollError> {
     let mut processed = 0;
     for update in updates {
+        let from_id = update
+            .pointer("/callback_query/from/id")
+            .or_else(|| update.pointer("/message/from/id"))
+            .and_then(Value::as_i64);
+        let is_admin = from_id
+            .map(|id| {
+                context.settings.admin_telegram_ids.contains(&id)
+                    || context.settings.limited_admin_telegram_ids.contains(&id)
+            })
+            .unwrap_or(false);
+        if let (Some(admin_id), Some(update_id)) =
+            (from_id, update.get("update_id").and_then(Value::as_i64))
+        {
+            if is_admin {
+                if let Some(target) = update
+                    .pointer("/callback_query/data")
+                    .and_then(Value::as_str)
+                    .and_then(|data| data.strip_prefix("owner:reply:"))
+                {
+                    if let Ok(target_id) = target.parse::<i64>() {
+                        engine
+                            .awaiting_owner_reply
+                            .insert(admin_id, ("telegram".into(), target_id));
+                        let callback_id = update
+                            .pointer("/callback_query/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let actions = vec![
+                            BotAction {
+                                method: "answerCallbackQuery".into(),
+                                payload: serde_json::json!({"callback_query_id": callback_id, "text": "Напиши ответ следующим сообщением."}),
+                            },
+                            BotAction {
+                                method: "sendMessage".into(),
+                                payload: serde_json::json!({
+                                    "chat_id": admin_id,
+                                    "text": format!("Ответ пользователю <code>{target_id}</code>.\nОтправь текст одним сообщением или /cancel для отмены."),
+                                    "parse_mode": "HTML"
+                                }),
+                            },
+                        ];
+                        enqueue_actions(db, update_id, &actions, context.timestamp)
+                            .map_err(|error| PollError::Handler(Box::new(error)))?;
+                        if poll.acknowledge(&update) {
+                            processed += 1;
+                        }
+                        continue;
+                    }
+                }
+                if let Some((platform, target_id)) =
+                    engine.awaiting_owner_reply.get(&admin_id).cloned()
+                {
+                    if let Some(text) = update.pointer("/message/text").and_then(Value::as_str) {
+                        let text = text.trim();
+                        if text.eq_ignore_ascii_case("/cancel")
+                            || text.eq_ignore_ascii_case("отмена")
+                        {
+                            engine.awaiting_owner_reply.remove(&admin_id);
+                            let actions = vec![BotAction {
+                                method: "sendMessage".into(),
+                                payload: serde_json::json!({"chat_id": admin_id, "text": "Ответ пользователю отменён.", "parse_mode": "HTML"}),
+                            }];
+                            enqueue_actions(db, update_id, &actions, context.timestamp)
+                                .map_err(|error| PollError::Handler(Box::new(error)))?;
+                            if poll.acknowledge(&update) {
+                                processed += 1;
+                            }
+                            continue;
+                        }
+                        if !text.is_empty() && !text.starts_with('/') {
+                            engine.awaiting_owner_reply.remove(&admin_id);
+                            let mut actions = Vec::new();
+                            if platform == "telegram" {
+                                actions.push(BotAction {
+                                    method: "sendMessage".into(),
+                                    payload: serde_json::json!({
+                                        "chat_id": target_id,
+                                        "text": format!("<b>Ответ от администратора:</b>\n\n{}", crate::format::escape_html(text)),
+                                        "parse_mode": "HTML"
+                                    }),
+                                });
+                            }
+                            actions.push(BotAction {
+                                method: "sendMessage".into(),
+                                payload: serde_json::json!({
+                                    "chat_id": admin_id,
+                                    "text": format!("Ответ успешно отправлен пользователю <code>{target_id}</code> ({platform})!"),
+                                    "parse_mode": "HTML"
+                                }),
+                            });
+                            enqueue_actions(db, update_id, &actions, context.timestamp)
+                                .map_err(|error| PollError::Handler(Box::new(error)))?;
+                            if poll.acknowledge(&update) {
+                                processed += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         let data = update
             .pointer("/callback_query/data")
             .and_then(Value::as_str);
@@ -723,10 +860,274 @@ pub async fn process_poll_updates(
     Ok(PollOutcome::Processed(processed))
 }
 
+fn attachment_label(message: &Value) -> Option<&'static str> {
+    const LABELS: [(&str, &str); 12] = [
+        ("photo", "фото"),
+        ("video", "видео"),
+        ("animation", "гифка"),
+        ("voice", "голосовое"),
+        ("video_note", "видеосообщение"),
+        ("audio", "аудио"),
+        ("document", "документ"),
+        ("sticker", "стикер"),
+        ("location", "геопозиция"),
+        ("contact", "контакт"),
+        ("poll", "опрос"),
+        ("dice", "кубик"),
+    ];
+    LABELS
+        .iter()
+        .find(|(key, _)| message.get(*key).is_some())
+        .map(|(_, label)| *label)
+}
+
+fn message_preview(text: Option<&str>, attachment: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
+        parts.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    if let Some(attachment) = attachment {
+        parts.push(attachment.to_string());
+    }
+    let preview = if parts.is_empty() {
+        "без текста".to_string()
+    } else {
+        parts.join(" ")
+    };
+    if preview.chars().count() > 160 {
+        let mut short: String = preview.chars().take(157).collect();
+        short = short.trim_end().to_string();
+        format!("{short}...")
+    } else {
+        preview
+    }
+}
+
+fn record_recent(
+    recent: &mut std::collections::HashMap<(String, i64), std::collections::VecDeque<String>>,
+    user_id: i64,
+    message: &Value,
+) {
+    let text = message
+        .get("text")
+        .or_else(|| message.get("caption"))
+        .and_then(Value::as_str);
+    let attachment = attachment_label(message).map(str::to_string);
+    let mut preview = message_preview(text, attachment.as_deref());
+    if message.get("forward_origin").is_some() {
+        preview = format!("пересланное ({preview})");
+    }
+    let bucket = recent.entry(("telegram".to_string(), user_id)).or_default();
+    if bucket.len() >= 5 {
+        bucket.pop_front();
+    }
+    bucket.push_back(format!(
+        "{} {}",
+        chrono::Local::now().format("%H:%M"),
+        preview
+    ));
+}
+
+/// Пересылает необработанное личное сообщение владельцу и присылает контекст
+/// с кнопками «Ответить» и «Посмотреть профиль». Для админов и групп пусто.
+fn owner_forward_actions(
+    recent: &std::collections::HashMap<(String, i64), std::collections::VecDeque<String>>,
+    update: &Value,
+    settings: &crate::config::Settings,
+) -> Vec<BotAction> {
+    let Some(message) = update.get("message") else {
+        return Vec::new();
+    };
+    if message.pointer("/chat/type").and_then(Value::as_str) != Some("private") {
+        return Vec::new();
+    }
+    let Some(from_id) = message.pointer("/from/id").and_then(Value::as_i64) else {
+        return Vec::new();
+    };
+    if settings.admin_telegram_ids.contains(&from_id)
+        || settings.limited_admin_telegram_ids.contains(&from_id)
+    {
+        return Vec::new();
+    }
+    let Some(admin_id) = settings.admin_telegram_ids.first() else {
+        return Vec::new();
+    };
+    let Some(chat_id) = message.pointer("/chat/id").and_then(Value::as_i64) else {
+        return Vec::new();
+    };
+    let Some(message_id) = message.get("message_id").and_then(Value::as_i64) else {
+        return Vec::new();
+    };
+    let has_text = message
+        .get("text")
+        .or_else(|| message.get("caption"))
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty());
+    if !has_text && attachment_label(message).is_none() && message.get("forward_origin").is_none() {
+        return Vec::new();
+    }
+    let mut actions = vec![BotAction {
+        method: "forwardMessage".into(),
+        payload: serde_json::json!({
+            "chat_id": admin_id,
+            "from_chat_id": chat_id,
+            "message_id": message_id
+        }),
+    }];
+    let display = message
+        .pointer("/from/full_name")
+        .and_then(Value::as_str)
+        .or_else(|| message.pointer("/from/first_name").and_then(Value::as_str))
+        .unwrap_or("Пользователь");
+    let username = message.pointer("/from/username").and_then(Value::as_str);
+    let profile = username
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("https://t.me/{name}"))
+        .unwrap_or_else(|| format!("tg://user?id={from_id}"));
+    let context_lines: Vec<String> = recent
+        .get(&("telegram".to_string(), from_id))
+        .map(|bucket| {
+            bucket
+                .iter()
+                .enumerate()
+                .map(|(index, line)| format!("{}. {}", index + 1, crate::format::escape_html(line)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let context = if context_lines.is_empty() {
+        "нет предыдущих сообщений".to_string()
+    } else {
+        context_lines.join("\n")
+    };
+    let text = format!(
+        "<b>Новое сообщение пользователя</b>\n\n<b>От:</b> <a href=\"{}\">{}</a> (ID: <code>{from_id}</code>)\n<b>Время:</b> {}\n\n<b>Последние сообщения:</b>\n{context}\n\nНажми «Ответить», чтобы ответить пользователю.",
+        crate::format::escape_html(&profile),
+        crate::format::escape_html(display),
+        chrono::Local::now().format("%d.%m.%Y %H:%M:%S")
+    );
+    let keyboard = serde_json::json!({
+        "inline_keyboard": [
+            [{"text": "Ответить", "callback_data": format!("owner:reply:{from_id}")}],
+            [{"text": "Посмотреть профиль", "url": profile}]
+        ]
+    });
+    actions.push(BotAction {
+        method: "sendMessage".into(),
+        payload: serde_json::json!({"chat_id": admin_id, "text": text, "parse_mode": "HTML", "reply_markup": keyboard}),
+    });
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn unhandled_private_message_is_forwarded_to_owner_with_context() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        db.execute(
+            "INSERT INTO users(platform,user_id,subscription_type,subscription_key,subscription_title,group_name,schedule_id,created_at,last_seen_at) VALUES ('telegram',42,'group','group:1','ИСП-25-1','ИСП-25-1',1,'now','now')",
+            [],
+        )
+        .unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_telegram_ids = vec![999];
+        let groups = GroupCatalog::default();
+        let search = SearchCatalog::default();
+        let context = EngineContext {
+            settings: &settings,
+            groups: &groups,
+            search: &search,
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = TelegramEngine::default();
+        let update = json!({"update_id":700,"message":{"message_id":5,"chat":{"id":42,"type":"private"},"from":{"id":42,"first_name":"Иван"},"text":"Подскажите, где 305 кабинет?"}});
+        assert!(matches!(
+            engine.handle(&mut db, &update, &context).unwrap(),
+            HandleOutcome::Handled
+        ));
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM delivery_outbox WHERE method='forwardMessage'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let notification = crate::outbox::get(&db, "telegram-update:700:1")
+            .unwrap()
+            .unwrap();
+        assert!(notification
+            .payload_json
+            .contains("Новое сообщение пользователя"));
+        assert!(notification.payload_json.contains("owner:reply:42"));
+        assert!(notification
+            .payload_json
+            .contains("Подскажите, где 305 кабинет?"));
+    }
+
+    #[tokio::test]
+    async fn owner_reply_is_delivered_to_user_and_confirmed() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_telegram_ids = vec![999];
+        let groups = GroupCatalog::default();
+        let search = SearchCatalog::default();
+        let context = EngineContext {
+            settings: &settings,
+            groups: &groups,
+            search: &search,
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = TelegramEngine::default();
+        let mut poll = crate::telegram_poll::TelegramLongPoll::new(1);
+        let updates = vec![
+            json!({"update_id":710,"callback_query":{"id":"cb","from":{"id":999},"message":{"message_id":1,"chat":{"id":999}},"data":"owner:reply:42"}}),
+            json!({"update_id":711,"message":{"message_id":2,"chat":{"id":999,"type":"private"},"from":{"id":999},"text":"Кабинет на третьем этаже."}}),
+        ];
+        process_poll_updates(
+            &mut poll,
+            &crate::notification::ApiTransport::new(
+                "http://127.0.0.1:1",
+                "http://127.0.0.1:1",
+                "t".into(),
+                "".into(),
+                "5.131",
+            )
+            .unwrap(),
+            &mut engine,
+            &mut db,
+            &context,
+            None,
+            updates,
+        )
+        .await
+        .unwrap();
+        let delivered = crate::outbox::get(&db, "telegram-update:711:0")
+            .unwrap()
+            .unwrap();
+        assert!(delivered.payload_json.contains("\"chat_id\":42"));
+        assert!(delivered.payload_json.contains("Ответ от администратора"));
+        let confirmation = crate::outbox::get(&db, "telegram-update:711:1")
+            .unwrap()
+            .unwrap();
+        assert!(confirmation
+            .payload_json
+            .contains("Ответ успешно отправлен"));
+    }
+
     #[test]
     fn start_registers_user_and_persists_response_once() {
         let mut db = Connection::open_in_memory().unwrap();
