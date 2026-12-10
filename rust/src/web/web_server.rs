@@ -965,16 +965,173 @@ async fn get_history(State(state): State<AppState>, headers: HeaderMap) -> Respo
 }
 
 // Telemetry handlers
-async fn telemetry_session() -> impl IntoResponse {
-    Json(json!({"status": "recorded"}))
+#[derive(Deserialize)]
+pub struct TelemetrySessionPayload {
+    pub session_id: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
+    pub user_id: Option<i64>,
+    pub account_id: Option<String>,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_scale")]
+    pub scale: i64,
+    pub active_group: Option<String>,
+    pub initial_page: Option<String>,
+    pub last_page: Option<String>,
 }
 
-async fn telemetry_ping() -> impl IntoResponse {
-    Json(json!({"status": "pong"}))
+fn default_platform() -> String {
+    "unknown".into()
+}
+fn default_theme() -> String {
+    "system".into()
+}
+fn default_scale() -> i64 {
+    100
 }
 
-async fn telemetry_event() -> impl IntoResponse {
-    Json(json!({"status": "logged"}))
+#[derive(Deserialize)]
+pub struct TelemetryPingPayload {
+    pub session_id: String,
+    #[serde(default)]
+    pub duration_seconds: i64,
+    pub active_group: Option<String>,
+    pub current_page: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct TelemetryEventPayload {
+    pub session_id: String,
+    pub event_type: String,
+    #[serde(default)]
+    pub event_data: Value,
+    #[serde(default = "default_platform")]
+    pub platform: String,
+    #[serde(default)]
+    pub user_id: i64,
+    pub account_id: Option<String>,
+}
+
+pub fn record_telemetry_session(
+    db: &rusqlite::Connection,
+    payload: &TelemetrySessionPayload,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let last_page = payload
+        .last_page
+        .clone()
+        .or_else(|| payload.initial_page.clone())
+        .unwrap_or_else(|| "/schedule".into());
+    let event_data = json!({"page": last_page, "group": payload.active_group});
+    let user_id = payload.user_id.unwrap_or(0);
+    db.execute(
+        "INSERT INTO miniapp_telemetry_sessions (id,account_id,platform,user_id,theme,scale,start_time,last_ping_time,duration_seconds,active_group,last_page,created_at) VALUES (?,?,?,?,?,?,?,?,0,?,?,?) ON CONFLICT(id) DO UPDATE SET last_ping_time=excluded.last_ping_time, theme=excluded.theme, scale=excluded.scale, active_group=COALESCE(excluded.active_group,active_group), last_page=COALESCE(excluded.last_page,last_page)",
+        rusqlite::params![
+            payload.session_id,
+            payload.account_id,
+            payload.platform,
+            user_id,
+            payload.theme,
+            payload.scale,
+            now,
+            now,
+            payload.active_group,
+            last_page,
+            now
+        ],
+    )?;
+    db.execute(
+        "INSERT INTO miniapp_telemetry_events (session_id,account_id,platform,user_id,event_type,event_data,created_at) VALUES (?,?,?,?, 'open', ?, ?)",
+        rusqlite::params![
+            payload.session_id,
+            payload.account_id,
+            payload.platform,
+            user_id,
+            event_data.to_string(),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn record_telemetry_ping(
+    db: &rusqlite::Connection,
+    payload: &TelemetryPingPayload,
+    now: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE miniapp_telemetry_sessions SET last_ping_time=?, duration_seconds=MAX(duration_seconds,?), active_group=COALESCE(?,active_group), last_page=COALESCE(?,last_page) WHERE id=?",
+        rusqlite::params![
+            now,
+            payload.duration_seconds.max(0),
+            payload.active_group,
+            payload.current_page,
+            payload.session_id
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn record_telemetry_event(
+    db: &rusqlite::Connection,
+    payload: &TelemetryEventPayload,
+    now: &str,
+) -> rusqlite::Result<()> {
+    let event_data = if payload.event_data.is_null() {
+        json!({})
+    } else {
+        payload.event_data.clone()
+    };
+    db.execute(
+        "INSERT INTO miniapp_telemetry_events (session_id,account_id,platform,user_id,event_type,event_data,created_at) VALUES (?,?,?,?,?,?,?)",
+        rusqlite::params![
+            payload.session_id,
+            payload.account_id,
+            payload.platform,
+            payload.user_id,
+            payload.event_type,
+            event_data.to_string(),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+async fn telemetry_session(
+    State(state): State<AppState>,
+    Json(payload): Json<TelemetrySessionPayload>,
+) -> Response {
+    let db = state.db.lock().await;
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    match record_telemetry_session(&db, &payload, &now) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response(),
+    }
+}
+
+async fn telemetry_ping(
+    State(state): State<AppState>,
+    Json(payload): Json<TelemetryPingPayload>,
+) -> Response {
+    let db = state.db.lock().await;
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    match record_telemetry_ping(&db, &payload, &now) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response(),
+    }
+}
+
+async fn telemetry_event(
+    State(state): State<AppState>,
+    Json(payload): Json<TelemetryEventPayload>,
+) -> Response {
+    let db = state.db.lock().await;
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    match record_telemetry_event(&db, &payload, &now) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response(),
+    }
 }
 
 // ----------------- Web Admin Handlers -----------------
@@ -1381,5 +1538,76 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn telemetry_session_ping_and_event_are_persisted() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        let session = TelemetrySessionPayload {
+            session_id: "s-1".into(),
+            platform: "telegram".into(),
+            user_id: Some(42),
+            account_id: Some("acc_1".into()),
+            theme: "dark".into(),
+            scale: 120,
+            active_group: Some("ИСП-25-1".into()),
+            initial_page: None,
+            last_page: Some("/history".into()),
+        };
+        record_telemetry_session(&db, &session, "2026-12-11T10:00:00").unwrap();
+        record_telemetry_session(&db, &session, "2026-12-11T10:01:00").unwrap();
+        let (theme, scale, page): (String, i64, String) = db
+            .query_row(
+                "SELECT theme,scale,last_page FROM miniapp_telemetry_sessions WHERE id='s-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (theme.as_str(), scale, page.as_str()),
+            ("dark", 120, "/history")
+        );
+        record_telemetry_ping(
+            &db,
+            &TelemetryPingPayload {
+                session_id: "s-1".into(),
+                duration_seconds: 90,
+                active_group: None,
+                current_page: Some("/schedule".into()),
+            },
+            "2026-12-11T10:02:00",
+        )
+        .unwrap();
+        let (duration, page): (i64, String) = db
+            .query_row(
+                "SELECT duration_seconds,last_page FROM miniapp_telemetry_sessions WHERE id='s-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((duration, page.as_str()), (90, "/schedule"));
+        record_telemetry_event(
+            &db,
+            &TelemetryEventPayload {
+                session_id: "s-1".into(),
+                event_type: "select_group".into(),
+                event_data: json!({"group": "ИСП-25-1"}),
+                platform: "telegram".into(),
+                user_id: 42,
+                account_id: Some("acc_1".into()),
+            },
+            "2026-12-11T10:03:00",
+        )
+        .unwrap();
+        let (open_events, custom_events): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM miniapp_telemetry_events WHERE event_type='open'), (SELECT count(*) FROM miniapp_telemetry_events WHERE event_type='select_group')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(open_events, 2);
+        assert_eq!(custom_events, 1);
     }
 }
