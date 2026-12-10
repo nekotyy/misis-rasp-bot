@@ -167,7 +167,7 @@
 | `OutboxBroker` | Транспорт задач outbox через RabbitMQ | не перенесено; есть локальное ядро SQLite outbox |
 | `DatabaseCleanupJobBroker`, `DatabaseCleanupJob` | Надёжное выполнение обслуживания БД | не перенесено |
 | `AutoDailyLessonCounterJobBroker`, `AutoDailyLessonCounterJob` | Задания ежедневного подсчёта занятий | не перенесено |
-| `ArchiveBackfill` | Возобновляемое восстановление архивных дней из снимков | не перенесено; есть отдельная запись архивных проекций |
+| `ArchiveBackfill` | Возобновляемое восстановление архивных дней из снимков | проверено (`archive_backfill.rs`: пакеты по 100, контрольная точка в той же транзакции, запуск при старте) |
 | `OcrScheduleImporter`, черновики и предпросмотр | Диалог импорта, выбор группы, подтверждение и статус | не перенесено |
 | `GeminiOcrEngine`, `OcrScheduleParser`, `compress_image_for_ocr` | Доступ к Gemini, подготовка изображения, распознавание и нормализация | не перенесено |
 | `merge_ocr_days`, `build_ocr_engine` | Объединение распознанного расписания, конфигурация движка | не перенесено |

@@ -38,6 +38,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     database::initialize(&mut conn)?;
     telegram_engine::ensure_schema(&conn)?;
     misis_rasp_core::admin_tasks::ensure_schema(&conn)?;
+
+    // Архивный backfill выполняется один раз при старте отдельным подключением,
+    // чтобы не соревноваться за mutex веб-сервера и ботов.
+    {
+        let path = settings.database_path.clone();
+        let timezone = settings.app_timezone.clone();
+        std::thread::spawn(move || {
+            let mut conn = match database::connect_existing(&path) {
+                Ok(conn) => conn,
+                Err(error) => {
+                    eprintln!("Не удалось открыть базу для восстановления архива: {error}");
+                    return;
+                }
+            };
+            let Ok(tz) = timezone.parse::<chrono_tz::Tz>() else {
+                eprintln!("Некорректная зона для восстановления архива: {timezone}");
+                return;
+            };
+            match misis_rasp_core::archive_backfill::run_all(&mut conn, tz) {
+                Ok(result) => println!(
+                    "Восстановление архива завершено: обработано {}, пропущено {}",
+                    result.processed, result.skipped
+                ),
+                Err(error) => eprintln!("Восстановление архива остановлено: {error}"),
+            }
+        });
+    }
     // Сеть каждого фонового задания не должна удерживать mutex веб-сервера.
     // Все подключения работают с той же проверенной базой в режиме WAL.
     let outbox_conn = database::connect_existing(&settings.database_path)?;
