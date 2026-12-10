@@ -373,6 +373,40 @@ impl ApiTransport {
         }
     }
 
+    /// Загружает документ Telegram по `file_id`. Нужен для импорта пар из
+    /// JSON-файла: API отдаёт адрес, файл скачивается отдельным запросом.
+    pub async fn get_telegram_document(&self, file_id: &str) -> Result<Vec<u8>, String> {
+        let result = self
+            .send(
+                "telegram",
+                "getFile",
+                &serde_json::json!({"file_id": file_id}),
+            )
+            .await
+            .map_err(|error| format!("getFile: {error:?}"))?;
+        let path = result
+            .get("file_path")
+            .and_then(Value::as_str)
+            .ok_or("Telegram не вернул путь к файлу")?;
+        let response = self
+            .client
+            .get(format!(
+                "{}/file/bot{}/{}",
+                self.telegram_base, self.telegram_token, path
+            ))
+            .send()
+            .await
+            .map_err(|error| format!("скачивание: {error}"))?;
+        if !response.status().is_success() {
+            return Err(format!("скачивание: HTTP {}", response.status()));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| format!("чтение файла: {error}"))?;
+        Ok(bytes.to_vec())
+    }
+
     /// Отправляет локальный документ в Telegram. Возвращает текст ошибки для
     /// администратора: файл больше лимита, сеть или отказ API.
     pub async fn send_telegram_document(

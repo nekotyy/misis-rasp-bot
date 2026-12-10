@@ -571,6 +571,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
+                        "cleandb" => {
+                            let db = worker_db.lock().await;
+                            let now_text = chrono::Utc::now()
+                                .format("%Y-%m-%dT%H:%M:%S")
+                                .to_string();
+                            let html = task.platform == "telegram";
+                            match misis_rasp_core::database::cleanup_database(&db, 14, &now_text) {
+                                Ok(cleaned) => (
+                                    true,
+                                    if html {
+                                        format!("<b>Очистка базы завершена!</b>\n\nУдалено устаревших записей: <b>{cleaned}</b>.")
+                                    } else {
+                                        format!("Очистка базы завершена!\n\nУдалено устаревших записей: {cleaned}.")
+                                    },
+                                ),
+                                Err(error) => (false, format!("Очистка не завершена: {error}")),
+                            }
+                        }
                         "counter_sync" => (
                             false,
                             "Ручной подсчёт пар ещё не перенесён в Rust.".to_string(),
@@ -610,11 +628,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let payload = if task.platform == "vk" {
                         serde_json::json!({
                             "peer_id": task.chat_id,
-                            "message": report,
+                            "message": misis_rasp_core::format::html_to_plain(&report),
                             "random_id": task.id,
                         })
                     } else {
-                        serde_json::json!({"chat_id": task.chat_id, "text": report})
+                        serde_json::json!({
+                            "chat_id": task.chat_id,
+                            "text": report,
+                            "parse_mode": "HTML"
+                        })
                     };
                     let method = if task.platform == "vk" {
                         "messages.send"

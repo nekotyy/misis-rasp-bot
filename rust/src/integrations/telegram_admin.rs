@@ -1,7 +1,7 @@
-﻿use serde_json::{json, Value};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-use crate::database::{cleanup_database, list_all_users};
+use crate::database::list_all_users;
 use crate::notification::{enqueue_broadcast_in_transaction, Broadcast};
 use crate::telegram_engine::EngineContext;
 use crate::telegram_ui::BotAction;
@@ -39,6 +39,7 @@ pub struct AdminFlow {
     pub user_search_state: HashMap<i64, (String, String)>,
 }
 
+#[cfg(test)]
 fn cleanup_utc(timestamp: f64) -> rusqlite::Result<String> {
     if !timestamp.is_finite() {
         return Err(rusqlite::Error::InvalidParameterName(
@@ -219,11 +220,17 @@ impl AdminFlow {
                         None,
                     )]));
                 }
-                let cleaned = cleanup_database(tx, 14, &cleanup_utc(context.timestamp)?)?;
+                crate::admin_tasks::enqueue(
+                    tx,
+                    "cleandb",
+                    "telegram",
+                    &chat_id.to_string(),
+                    context.timestamp,
+                )?;
                 return Ok(Some(vec![send_message(
                     chat_id,
-                    &format!("<b>Очистка базы завершена!</b>\n\nУдалено устаревших записей: <b>{cleaned}</b>."),
-                    Some(admin_back_keyboard()),
+                    "<b>Запущена принудительная очистка базы данных...</b>\n\nПосле завершения очистки служебный отчёт будет выслан администраторам.",
+                    None,
                 )]));
             }
 
@@ -371,6 +378,9 @@ impl AdminFlow {
                     | "import_lessons_confirm"
                     | "import_lessons_cancel"
                     | "cleandb"
+                    | "ocr_import"
+                    | "ocr_summary_import"
+                    | "gemini_status"
                     | "ocr_json_import"
                     | "ocr_summary_cancel"
                     | "ocr_summary_confirm"
@@ -478,13 +488,21 @@ impl AdminFlow {
         }
 
         if action == "cleandb" {
-            let cleaned = cleanup_database(tx, 14, &cleanup_utc(context.timestamp)?)?;
-            let text = format!(
-                "<b>Очистка базы завершена!</b>\n\nУдалено устаревших записей: <b>{cleaned}</b>."
-            );
+            crate::admin_tasks::enqueue(
+                tx,
+                "cleandb",
+                "telegram",
+                &chat_id.to_string(),
+                context.timestamp,
+            )?;
+            let text = "<b>Запущена принудительная очистка базы данных...</b>\n\nПосле завершения очистки служебный отчёт будет выслан администраторам.";
             return Ok(vec![
-                edit_or_send(chat_id, message_id, &text, Some(admin_back_keyboard())),
-                answer_callback(callback_id, Some("Очистка завершена"), false),
+                edit_or_send(chat_id, message_id, text, Some(admin_back_keyboard())),
+                answer_callback(
+                    callback_id,
+                    Some("Запущена принудительная очистка БД..."),
+                    false,
+                ),
             ]);
         }
 
@@ -608,6 +626,21 @@ impl AdminFlow {
                 edit_or_send(chat_id, message_id, &text, Some(kb)),
                 answer_callback(callback_id, None, false),
             ]);
+        }
+
+        // OCR через Gemini не переносится: фото и управление сессией остаются в
+        // Python-версии, JSON-импорт расписания работает без Gemini.
+        if matches!(
+            action,
+            "ocr_import" | "ocr_summary_import" | "gemini_status"
+        ) {
+            return Ok(vec![answer_callback(
+                callback_id,
+                Some(
+                    "OCR через Gemini ещё не перенесён в Rust-версию. Используйте импорт OCR JSON.",
+                ),
+                true,
+            )]);
         }
 
         // Импорт OCR JSON
@@ -2286,7 +2319,16 @@ pub fn admin_schedule_keyboard() -> Value {
                 {"text": "Сохранить эталон", "callback_data": "admin:baseline"}
             ],
             [
+                {"text": "Расписание с фото (OCR)", "callback_data": "admin:ocr_import"}
+            ],
+            [
+                {"text": "Сводное расписание (все группы)", "callback_data": "admin:ocr_summary_import"}
+            ],
+            [
                 {"text": "Импорт OCR JSON", "callback_data": "admin:ocr_json_import"}
+            ],
+            [
+                {"text": "Управление Gemini", "callback_data": "admin:gemini_status"}
             ],
             [
                 {"text": "« Назад в меню", "callback_data": "admin:back"}

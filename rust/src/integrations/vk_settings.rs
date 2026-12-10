@@ -599,7 +599,7 @@ fn open_link_keyboard(link: &str, label: &str) -> Value {
 }
 
 fn main_keyboard(user: &UserRecord) -> Value {
-    crate::vk_engine::vk_main_keyboard(user.subscription_key.is_some())
+    crate::vk_engine::vk_main_keyboard(Some(user))
 }
 
 fn settings_keyboard(user: &UserRecord) -> Value {

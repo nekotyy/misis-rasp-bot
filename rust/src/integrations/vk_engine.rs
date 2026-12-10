@@ -140,7 +140,7 @@ impl VkEngine {
                     return Ok(Some(vec![vk_send_message(
                         peer_id,
                         "Ответ пользователю отменён.",
-                        Some(vk_main_keyboard(user.subscription_key.is_some())),
+                        Some(vk_main_keyboard(Some(&user))),
                     )]));
                 }
                 if !text.is_empty() && !text.starts_with('/') {
@@ -155,7 +155,7 @@ impl VkEngine {
                             vk_send_message(
                                 peer_id,
                                 &format!("Ответ отправлен пользователю {target}."),
-                                Some(vk_main_keyboard(user.subscription_key.is_some())),
+                                Some(vk_main_keyboard(Some(&user))),
                             ),
                         ]));
                     }
@@ -227,9 +227,12 @@ impl VkEngine {
         if normalized == "закрыть админку" && is_admin {
             self.awaiting_admin_json_import.remove(&actor_id);
             self.admin_json_drafts.remove(&actor_id);
-            let menu_text = format_vk_main_menu(&user);
-            let kb = vk_main_keyboard(user.subscription_key.is_some());
-            return Ok(Some(vec![vk_send_message(peer_id, &menu_text, Some(kb))]));
+            return Ok(Some(vec![main_menu_screen(
+                tx,
+                peer_id,
+                &user,
+                context.now.date(),
+            )]));
         }
 
         if normalized == "назад в админку" && is_admin {
@@ -243,6 +246,16 @@ impl VkEngine {
         if (normalized == "расписание и ocr" || normalized == "расписание и оцр") && is_admin
         {
             let text = "<b>Расписание и OCR</b>\n───────────────────────────\nУправление источниками и загрузка готового JSON:";
+            let kb = vk_admin_schedule_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
+        if matches!(
+            normalized.as_str(),
+            "расписание с фото" | "сводное расписание" | "управление gemini"
+        ) && is_admin
+        {
+            let text = "OCR через Gemini ещё не перенесён в Rust-версию. Используйте «Импорт OCR JSON» — он работает без Gemini.";
             let kb = vk_admin_schedule_keyboard();
             return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
         }
@@ -427,7 +440,11 @@ impl VkEngine {
             )]));
         }
 
-        if normalized == "статистика mini app" && is_admin {
+        if matches!(
+            normalized.as_str(),
+            "статистика mini app" | "/miniapp_stats" | "/app_stats"
+        ) && is_admin
+        {
             let stats = crate::database::collect_miniapp_stats(tx, context.now)?;
             let text = crate::telegram_donate::format_miniapp_stats_report(&stats, now);
             let kb = vk_admin_monitor_keyboard();
@@ -596,14 +613,18 @@ impl VkEngine {
             return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
         }
 
-        if normalized == "очистить бд" && is_admin {
-            let now_text = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-            let cleaned = crate::database::cleanup_database(tx, 14, &now_text)?;
-            let text = format!(
-                "<b>Очистка базы завершена!</b>\n\nУдалено устаревших записей: <b>{cleaned}</b>."
-            );
-            let kb = vk_admin_service_keyboard();
-            return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
+        if matches!(normalized.as_str(), "очистить бд" | "/cleandb" | "cleandb") && is_admin
+        {
+            crate::admin_tasks::enqueue(
+                tx,
+                "cleandb",
+                "vk",
+                &peer_id.to_string(),
+                context.timestamp,
+            )?;
+            let text = "Запущена принудительная очистка базы данных...\n\nПосле завершения очистки служебный отчёт будет выслан администраторам.";
+            let kb = vk_simple_keyboard(&[&["Назад в админку"]]);
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
         }
 
         if matches!(normalized.as_str(), "перепарсить" | "сохранить эталон") && is_admin
@@ -658,10 +679,48 @@ impl VkEngine {
                 self.awaiting_group.insert(actor_id);
                 return Ok(Some(vec![vk_send_message(peer_id, group_prompt(), None)]));
             } else {
-                let menu_text = format_vk_main_menu(&user);
-                let kb = vk_main_keyboard_for(&user);
-                return Ok(Some(vec![vk_send_message(peer_id, &menu_text, Some(kb))]));
+                return Ok(Some(vec![main_menu_screen(
+                    tx,
+                    peer_id,
+                    &user,
+                    context.now.date(),
+                )]));
             }
+        }
+
+        // 1b. Настройка группы/беседы — как Python is_group_setup_command.
+        let is_group_setup = matches!(
+            normalized.as_str(),
+            "/startgroup"
+                | "/group"
+                | "startgroup"
+                | "group"
+                | "настройка группы"
+                | "настройки группы"
+                | "настроить группу"
+                | "группа"
+        ) || normalized.starts_with("/startgroup")
+            || normalized.starts_with("/group ")
+            || normalized.starts_with("startgroup ")
+            || normalized.starts_with("group ")
+            || normalized.starts_with("настройка группы")
+            || normalized.starts_with("настройки группы")
+            || normalized.starts_with("настроить группу")
+            || normalized.starts_with("группа ")
+            || normalized.starts_with("группа:")
+            || normalized.starts_with("группа -")
+            || normalized.starts_with("группа-");
+        if is_group_setup {
+            if !is_chat {
+                let instructions = "Настройка бота в беседах ВКонтакте\n\nЧтобы получать расписание и уведомления об изменениях в вашей беседe:\n1. Добавьте бота в беседу из сообщества.\n2. Дайте боту доступ к переписке (или сделайте администратором беседы).\n3. В беседе отправьте команду /startgroup или фразы Настройка группы / Группа.\n4. Укажите название вашей учебной группы (например: ИСП-25-1 или МТО-25).";
+                return Ok(Some(vec![vk_send_message(peer_id, instructions, None)]));
+            }
+            self.awaiting_group.insert(actor_id);
+            return Ok(Some(vec![vk_send_message(
+                peer_id,
+                "Быстрая настройка беседы\n\nПришлите название вашей учебной группы одним сообщением (например: ИСП-25-1 или МТО-25):",
+                None,
+            )]));
         }
 
         // 2. Ожидание группы
@@ -674,24 +733,33 @@ impl VkEngine {
             ) {
                 crate::database::set_subscription_in_transaction(tx, "vk", actor_id, &target, now)?;
                 self.awaiting_group.remove(&actor_id);
-                let title = target.subscription_title.as_str();
-                let success = format!(
-                    "Группа успешно сохранена: <b>{}</b>!\n\nТеперь ты можешь быстро смотреть расписание и получать уведомления.",
-                    title
-                );
-                let kb = vk_main_keyboard(true);
-                return Ok(Some(vec![vk_send_message(peer_id, &success, Some(kb))]));
+                let updated = crate::database::get_user(tx, "vk", actor_id)?.unwrap_or(user);
+                return Ok(Some(vec![main_menu_screen(
+                    tx,
+                    peer_id,
+                    &updated,
+                    context.now.date(),
+                )]));
             } else {
-                let not_found = format!(
-                    "Группа «{text}» не найдена.\n\nПроверь правильность написания или напиши фамилию преподавателя (например: ИСП-25-1 или Волошина):"
-                );
-                return Ok(Some(vec![vk_send_message(peer_id, &not_found, None)]));
+                return Ok(Some(vec![vk_send_message(
+                    peer_id,
+                    &group_prompt_with_error(Some(
+                        "Группа не найдена. Проверь написание и попробуй еще раз.",
+                    )),
+                    None,
+                )]));
             }
         }
 
         // 2b. Настройки, справка, обращения, персонализация, кабинет, подгруппа.
         if let Some(actions) = self.settings.handle(tx, update, &user, context, now)? {
             return Ok(Some(actions));
+        }
+
+        if is_admin && text.starts_with("/reply ") {
+            if let Some(actions) = handle_admin_reply(tx, peer_id, &text)? {
+                return Ok(Some(actions));
+            }
         }
 
         if is_admin {
@@ -732,9 +800,12 @@ impl VkEngine {
 
         if normalized == "назад в меню" {
             self.settings.reset_user(actor_id);
-            let menu_text = format_vk_main_menu(&user);
-            let kb = vk_main_keyboard_for(&user);
-            return Ok(Some(vec![vk_send_message(peer_id, &menu_text, Some(kb))]));
+            return Ok(Some(vec![main_menu_screen(
+                tx,
+                peer_id,
+                &user,
+                context.now.date(),
+            )]));
         }
 
         if normalized == "отписаться от группы" {
@@ -758,6 +829,35 @@ impl VkEngine {
         };
         let university = crate::subgroups::is_university_group(Some(&user));
 
+        // 3. Меню расписания по /rasp и кнопке «Расписание».
+        if matches!(normalized.as_str(), "/rasp" | "расписание") {
+            if user.subscription_key.is_none() {
+                self.awaiting_group.insert(actor_id);
+                return Ok(Some(vec![vk_send_message(peer_id, group_prompt(), None)]));
+            }
+            let mut actions = Vec::new();
+            if let Some(sticker) = user
+                .custom_sticker_file_id
+                .as_deref()
+                .and_then(|value| value.parse::<i64>().ok())
+            {
+                actions.push(BotAction {
+                    method: "messages.send".into(),
+                    payload: json!({
+                        "peer_id": peer_id,
+                        "sticker_id": sticker,
+                        "random_id": vk_random(&format!("sticker:{peer_id}:{sticker}"))
+                    }),
+                });
+            }
+            actions.push(vk_send_message(
+                peer_id,
+                "Выбери нужный вариант расписания.",
+                Some(vk_schedule_keyboard()),
+            ));
+            return Ok(Some(actions));
+        }
+
         // 3. Быстрые команды расписания
         let cmd = payload
             .as_ref()
@@ -776,7 +876,7 @@ impl VkEngine {
                 today,
                 university,
             );
-            let kb = vk_main_keyboard(true);
+            let kb = vk_main_keyboard(Some(&user));
             return Ok(Some(vec![vk_send_message(peer_id, &screen.text, Some(kb))]));
         }
 
@@ -792,7 +892,7 @@ impl VkEngine {
                 tomorrow,
                 university,
             );
-            let kb = vk_main_keyboard(true);
+            let kb = vk_main_keyboard(Some(&user));
             return Ok(Some(vec![vk_send_message(peer_id, &screen.text, Some(kb))]));
         }
 
@@ -808,7 +908,7 @@ impl VkEngine {
                 day_after,
                 university,
             );
-            let kb = vk_main_keyboard(true);
+            let kb = vk_main_keyboard(Some(&user));
             return Ok(Some(vec![vk_send_message(peer_id, &screen.text, Some(kb))]));
         }
 
@@ -819,7 +919,7 @@ impl VkEngine {
                 .map(|s| s.text)
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let kb = vk_main_keyboard(user.subscription_key.is_some());
+            let kb = vk_main_keyboard(Some(&user));
             return Ok(Some(vec![vk_send_message(peer_id, &bells_text, Some(kb))]));
         }
 
@@ -847,7 +947,7 @@ impl VkEngine {
                 &context.settings.miniapp_url
             };
             let text = format!("<b>Mini App расписания</b>\n\nОткрыть веб-приложение расписания можно по ссылке:\n{app_url}");
-            let kb = vk_main_keyboard(user.subscription_key.is_some());
+            let kb = vk_main_keyboard(Some(&user));
             return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
         }
 
@@ -861,9 +961,7 @@ impl VkEngine {
         if peer_id < VK_CHAT_PEER_THRESHOLD && !is_admin {
             actions = self.owner_forward_actions(peer_id, actor_id, message);
         }
-        let menu_text = format_vk_main_menu(&user);
-        let kb = vk_main_keyboard_for(&user);
-        actions.push(vk_send_message(peer_id, &menu_text, Some(kb)));
+        actions.push(main_menu_screen(tx, peer_id, &user, context.now.date()));
         Ok(Some(actions))
     }
 
@@ -1673,11 +1771,9 @@ impl VkEngine {
         }
 
         if cmd == "menu:main" {
-            let menu_text = format_vk_main_menu(&user);
-            let kb = vk_main_keyboard(user.subscription_key.is_some());
             let actions = vec![
                 vk_event_answer(event_id, user_id, peer_id, None),
-                vk_send_message(peer_id, &menu_text, Some(kb)),
+                main_menu_screen(tx, peer_id, &user, chrono::Local::now().date_naive()),
             ];
             return Ok(Some(actions));
         }
@@ -1697,43 +1793,82 @@ fn strip_vk_mention(text: &str) -> String {
     text.to_string()
 }
 
-fn format_vk_main_menu(user: &UserRecord) -> String {
-    let sub = user
-        .subscription_title
-        .as_deref()
-        .or(user.group_name.as_deref())
-        .unwrap_or("не выбрана");
-    format!(
-        "<b>Главное меню бота</b>\n───────────────────────────\n\
-        Текущая подписка: <b>{}</b>\n\n\
-        Выбери нужное действие на кнопках ниже:",
-        crate::format::escape_html(sub)
+fn university_subscription(user: &UserRecord) -> bool {
+    user.schedule_id.is_some_and(|id| id < 0)
+        || user
+            .subscription_url
+            .as_deref()
+            .and_then(crate::sources::university_kind)
+            .is_some()
+}
+
+fn format_vk_main_menu(
+    user: &UserRecord,
+    snapshot: Option<&crate::ScheduleSnapshot>,
+    today: chrono::NaiveDate,
+) -> String {
+    let caption = crate::subscription::subscription_caption(
+        user.subscription_type.as_deref(),
+        user.subscription_title.as_deref(),
+        user.audience_subscription_title.as_deref(),
     )
+    .unwrap_or_else(|| "Подписка пока не выбрана.".into());
+    let mut lines = vec![
+        "Привет! Я бот расписания колледжа и университета".to_string(),
+        String::new(),
+        caption,
+    ];
+    if university_subscription(user) {
+        let week = crate::telegram_ui::snapshot_current_week(snapshot, today);
+        lines.push(format!("Учимся по: {}", crate::format::week_name(week)));
+        if crate::subgroups::is_university_group(Some(user)) {
+            let subgroup = crate::subgroups::personal_subgroup(Some(user))
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "все".into());
+            lines.push(format!("Подгруппа: {subgroup}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push("Используй кнопки ниже для расписания.".into());
+    if user.is_admin {
+        lines.push("Кнопка «Админка» доступна тебе как администратору.".into());
+    }
+    lines.join("\n")
+}
+
+/// Главное меню: снимок подписки нужен только для строки «Учимся по».
+fn main_menu_screen(
+    conn: &rusqlite::Connection,
+    peer_id: i64,
+    user: &UserRecord,
+    today: chrono::NaiveDate,
+) -> BotAction {
+    let snapshot = crate::database::latest_snapshot(
+        conn,
+        "current",
+        user.schedule_id,
+        user.subscription_key.as_deref(),
+    )
+    .ok()
+    .flatten()
+    .map(|row| row.content);
+    let text = format_vk_main_menu(user, snapshot.as_ref(), today);
+    vk_send_message(peer_id, &text, Some(vk_main_keyboard(Some(user))))
 }
 
 fn format_vk_settings(user: &UserRecord) -> String {
-    let sub = user
-        .subscription_title
-        .as_deref()
-        .or(user.group_name.as_deref())
-        .unwrap_or("не выбрана");
+    let caption = crate::subscription::subscription_caption(
+        user.subscription_type.as_deref(),
+        user.subscription_title.as_deref(),
+        user.audience_subscription_title.as_deref(),
+    )
+    .unwrap_or_else(|| "Подписка: не выбрана".into());
     let notifs = if user.homework_notifications_enabled {
         "включены"
     } else {
         "выключены"
     };
-    let subgroup = user
-        .university_subgroup
-        .map(|n| format!("{n} подгруппа"))
-        .unwrap_or_else(|| "Все подгруппы".into());
-
-    format!(
-        "<b>Настройки</b>\n───────────────────────────\n\
-        • Подписка: <b>{}</b>\n\
-        • Уведомления: <b>{notifs}</b>\n\
-        • Подгруппа: <b>{subgroup}</b>",
-        crate::format::escape_html(sub)
-    )
+    format!("Дополнительно\n\n{caption}\nУведомления: {notifs}")
 }
 
 fn vk_total_pages(count: usize) -> usize {
@@ -1908,6 +2043,114 @@ fn vk_random(value: &str) -> i64 {
     i64::from_le_bytes(bytes).abs().max(1)
 }
 
+fn nth_token_rest(text: &str, count: usize) -> String {
+    let mut rest = text;
+    let mut tokens = text.split_whitespace();
+    for _ in 0..count {
+        let Some(token) = tokens.next() else {
+            return String::new();
+        };
+        if let Some(position) = rest.find(token) {
+            rest = &rest[position + token.len()..];
+        }
+    }
+    rest.trim_start().to_string()
+}
+
+/// `/reply tg|vk <id> <текст>`, `/reply <id_обращения> <текст>` или
+/// `/reply <id> <текст>` — как в Python-боте.
+fn handle_admin_reply(
+    tx: &rusqlite::Transaction<'_>,
+    peer_id: i64,
+    text: &str,
+) -> Result<Option<Vec<BotAction>>, Box<dyn std::error::Error>> {
+    let rest = text.trim_start_matches("/reply ");
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return Ok(None);
+    }
+    let first = tokens[0].trim_start_matches('#');
+    let mut target_platform = "vk";
+    let mut target_user_id: Option<i64> = None;
+    let mut feedback_id: Option<i64> = None;
+    let reply_text;
+    match first.to_lowercase().as_str() {
+        "tg" | "telegram" => {
+            target_platform = "telegram";
+            target_user_id = tokens[1].parse::<i64>().ok();
+            reply_text = nth_token_rest(text, 3);
+        }
+        "vk" => {
+            target_user_id = tokens[1].parse::<i64>().ok();
+            reply_text = nth_token_rest(text, 3);
+        }
+        other if other.chars().all(|c| c.is_ascii_digit()) => {
+            feedback_id = other.parse::<i64>().ok();
+            reply_text = nth_token_rest(text, 2);
+            if let Some(feedback_id) = feedback_id {
+                if let Some(feedback) = crate::database::get_feedback_message(tx, feedback_id)? {
+                    target_platform = if feedback.platform == "telegram" {
+                        "telegram"
+                    } else {
+                        "vk"
+                    };
+                    target_user_id = Some(feedback.user_id);
+                }
+            }
+        }
+        _ => {
+            target_user_id = first.parse::<i64>().ok();
+            reply_text = nth_token_rest(text, 2);
+        }
+    }
+    let (Some(target_user_id), false) = (target_user_id, reply_text.is_empty()) else {
+        return Ok(Some(vec![vk_send_message(
+            peer_id,
+            "Использование: /reply tg|vk <id> <текст ответа> или /reply <id обращения> <текст ответа>.",
+            None,
+        )]));
+    };
+    let mut actions = Vec::new();
+    if target_platform == "telegram" {
+        actions.push(BotAction {
+            method: "sendMessage".into(),
+            payload: json!({
+                "chat_id": target_user_id,
+                "text": format!(
+                    "<b>Ответ от администратора:</b>\n\n{}",
+                    crate::format::escape_html(&reply_text)
+                ),
+                "parse_mode": "HTML"
+            }),
+        });
+    } else {
+        actions.push(vk_send_message(
+            target_user_id,
+            &format!("Ответ от администратора:\n\n{reply_text}"),
+            None,
+        ));
+    }
+    let feedback = match feedback_id {
+        Some(id) => Some(id),
+        None => crate::database::get_latest_open_feedback(tx, target_platform, target_user_id)?
+            .map(|row| row.id),
+    };
+    if let Some(id) = feedback {
+        let _ = crate::database::answer_feedback_message(
+            tx,
+            id,
+            &reply_text,
+            &chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        );
+    }
+    actions.push(vk_send_message(
+        peer_id,
+        &format!("Ответ успешно отправлен пользователю {target_user_id} ({target_platform})!"),
+        None,
+    ));
+    Ok(Some(actions))
+}
+
 fn resolve_vk_group(context: &EngineContext<'_>, text: &str) -> Option<(i64, String)> {
     if let Ok(schedule_id) = text.trim().parse::<i64>() {
         let name = context
@@ -1925,59 +2168,64 @@ fn group_prompt() -> &'static str {
     "Укажи свою группу\n\nНапиши её как на сайте: например, ИСП-25-1 или ТЭ/ПТ-26д.\nНапример: ИСП-25-1\n\nРегистр не важен."
 }
 
-/// Главное меню с подгруппой для университетской группы — как в Python.
-pub fn vk_main_keyboard_for(user: &UserRecord) -> Value {
-    let mut keyboard = vk_main_keyboard(user.subscription_key.is_some());
-    if crate::subgroups::is_university_group(Some(user)) {
-        let label = match user.university_subgroup {
-            Some(number) => format!("Подгруппа: {number}"),
-            None => "Выбрать подгруппу".to_string(),
-        };
-        if let Some(buttons) = keyboard.get_mut("buttons").and_then(Value::as_array_mut) {
-            buttons.insert(
-                1,
-                json!([{
-                    "action": {"type": "text", "label": label},
-                    "color": "secondary"
-                }]),
-            );
-        }
+fn group_prompt_with_error(error: Option<&str>) -> String {
+    let mut text = group_prompt().to_string();
+    if let Some(error) = error {
+        text.push_str("\n\n");
+        text.push_str(error);
     }
-    keyboard
+    text
 }
 
-pub fn vk_main_keyboard(has_sub: bool) -> Value {
-    if has_sub {
-        json!({
-            "one_time": false,
-            "inline": false,
-            "buttons": [
-                [
-                    {"action": {"type": "text", "label": "Расписание на сегодня", "payload": "{\"cmd\": \"schedule:today\"}"}, "color": "primary"},
-                    {"action": {"type": "text", "label": "Расписание на завтра", "payload": "{\"cmd\": \"schedule:tomorrow\"}"}, "color": "primary"}
-                ],
-                [
-                    {"action": {"type": "text", "label": "Расписание на 2 дня", "payload": "{\"cmd\": \"schedule:after\"}"}, "color": "secondary"},
-                    {"action": {"type": "text", "label": "Расписание звонков", "payload": "{\"cmd\": \"bells\"}"}, "color": "secondary"}
-                ],
-                [
-                    {"action": {"type": "text", "label": "Найти расписание", "payload": "{\"cmd\": \"search\"}"}, "color": "secondary"},
-                    {"action": {"type": "text", "label": "Настройки", "payload": "{\"cmd\": \"settings\"}"}, "color": "secondary"}
-                ]
-            ]
-        })
-    } else {
-        json!({
-            "one_time": false,
-            "inline": false,
-            "buttons": [
-                [
-                    {"action": {"type": "text", "label": "Найти расписание", "payload": "{\"cmd\": \"search\"}"}, "color": "primary"},
-                    {"action": {"type": "text", "label": "Расписание звонков", "payload": "{\"cmd\": \"bells\"}"}, "color": "secondary"}
-                ]
-            ]
-        })
+/// Главное меню: «Расписание», подгруппа или кабинет, «Дополнительно» и
+/// «Админка» для администратора — как в Python.
+pub fn vk_main_keyboard_for(user: &UserRecord) -> Value {
+    vk_main_keyboard(Some(user))
+}
+
+pub fn vk_main_keyboard(user: Option<&UserRecord>) -> Value {
+    let mut rows: Vec<Vec<Value>> = vec![vec![text_button("Расписание", "primary")]];
+    if let Some(user) = user {
+        if crate::subgroups::is_university_group(Some(user)) {
+            let label = match crate::subgroups::personal_subgroup(Some(user)) {
+                Some(number) => format!("Подгруппа: {number}"),
+                None => "Выбрать подгруппу".to_string(),
+            };
+            rows.push(vec![text_button(&label, "secondary")]);
+        } else if user.subscription_type.as_deref() == Some("teacher") {
+            let label = if user
+                .audience_subscription_key
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+            {
+                "Изменить кабинет"
+            } else {
+                "Подписаться на кабинет"
+            };
+            rows.push(vec![text_button(label, "secondary")]);
+        }
     }
+    rows.push(vec![text_button("Дополнительно", "secondary")]);
+    if user.is_some_and(|user| user.is_admin) {
+        rows.push(vec![text_button("Админка", "negative")]);
+    }
+    json!({"one_time": false, "inline": false, "buttons": rows})
+}
+
+fn text_button(label: &str, color: &str) -> Value {
+    json!({"action": {"type": "text", "label": label}, "color": color})
+}
+
+/// Меню расписания: те же кнопки, что в Python `schedule_keyboard()`.
+pub fn vk_schedule_keyboard() -> Value {
+    vk_simple_keyboard(&[
+        &["Расписание на сегодня"],
+        &["Расписание на завтра"],
+        &["Расписание на 2 дня"],
+        &["Расписание звонков"],
+        &["Найти расписание"],
+        &["Назад в меню"],
+    ])
 }
 
 pub fn vk_settings_keyboard(user: &UserRecord) -> Value {
@@ -2171,7 +2419,8 @@ pub fn vk_admin_main_keyboard() -> Value {
 pub fn vk_admin_schedule_keyboard() -> Value {
     vk_simple_keyboard(&[
         &["Перепарсить", "Сохранить эталон"],
-        &["Импорт OCR JSON"],
+        &["Расписание с фото", "Сводное расписание"],
+        &["Импорт OCR JSON", "Управление Gemini"],
         &["Назад в админку"],
     ])
 }
@@ -2294,7 +2543,7 @@ mod tests {
         assert!(actions2[0].payload["message"]
             .as_str()
             .unwrap()
-            .contains("Группа успешно сохранена"));
+            .contains("Привет! Я бот расписания колледжа и университета"));
 
         let user = get_user(&db, "vk", 12345).unwrap().unwrap();
         assert_eq!(user.subscription_title.as_deref(), Some("ИСП-25-1"));
@@ -2602,6 +2851,62 @@ mod tests {
     }
 
     #[test]
+    fn vk_main_and_schedule_menus_match_python() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        crate::admin_tasks::ensure_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO users(platform,user_id,subscription_type,subscription_key,subscription_title,group_name,schedule_id,created_at,last_seen_at) VALUES ('vk',555,'group','group:101','ИСП-25-1','ИСП-25-1',101,'now','now')",
+            [],
+        )
+        .unwrap();
+        let settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = VkEngine::default();
+        let mut say = |text: &str| {
+            let update = json!({
+                "type": "message_new",
+                "object": {"message": {"peer_id": 555, "from_id": 555, "conversation_message_id": 1, "text": text}}
+            });
+            let tx = db.transaction().unwrap();
+            let actions = engine
+                .handle(&tx, &update, &context, "2026-11-09T12:00:00")
+                .unwrap()
+                .unwrap();
+            tx.commit().unwrap();
+            actions
+        };
+        let start = say("/start");
+        let text = start[0].payload["message"].as_str().unwrap();
+        assert!(text.contains("Привет! Я бот расписания колледжа и университета"));
+        assert!(text.contains("Твоя группа: ИСП-25-1"));
+        assert!(!text.contains("<b>"));
+        let keyboard = start[0].payload["keyboard"].as_str().unwrap();
+        assert!(keyboard.contains("\"Расписание\""), "{keyboard}");
+        assert!(keyboard.contains("\"Дополнительно\""), "{keyboard}");
+        assert!(!keyboard.contains("Расписание на сегодня"), "{keyboard}");
+        let menu = say("Расписание");
+        assert_eq!(
+            menu[0].payload["message"].as_str().unwrap(),
+            "Выбери нужный вариант расписания."
+        );
+        let keyboard = menu[0].payload["keyboard"].as_str().unwrap();
+        assert!(keyboard.contains("Расписание на 2 дня"), "{keyboard}");
+        assert!(keyboard.contains("Найти расписание"), "{keyboard}");
+        assert!(keyboard.contains("Назад в меню"), "{keyboard}");
+    }
+
+    #[test]
     fn vk_admin_lesson_wizard_saves_config() {
         let dir = tempfile::tempdir().unwrap();
         let counters = dir.path().join("lesson_counters.json");
@@ -2742,6 +3047,55 @@ mod tests {
         assert!(reply.iter().any(|action| action.payload["message"]
             .as_str()
             .is_some_and(|text| text.contains("Ответ отправлен"))));
+    }
+
+    #[test]
+    fn vk_admin_reply_command_reaches_user_and_closes_feedback() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        crate::admin_tasks::ensure_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO feedback_messages(created_at,platform,user_id,user_name,message_type,message_text,status) VALUES ('2026-11-09T10:00:00','vk',555,'Пользователь','feedback','Не работает поиск','open')",
+            [],
+        )
+        .unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_vk_id = Some(777);
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = VkEngine::default();
+        let update = json!({
+            "type": "message_new",
+            "object": {"message": {"peer_id": 777, "from_id": 777, "conversation_message_id": 3, "text": "/reply 1 Спасибо, уже исправлено."}}
+        });
+        let tx = db.transaction().unwrap();
+        let actions = engine
+            .handle(&tx, &update, &context, "2026-11-09T12:00:00")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(actions.iter().any(|action| action.payload["peer_id"] == 555
+            && action.payload["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("Ответ от администратора"))));
+        let (status, reply): (String, String) = db
+            .query_row(
+                "SELECT status, reply_text FROM feedback_messages WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "answered");
+        assert_eq!(reply, "Спасибо, уже исправлено.");
     }
 
     #[test]

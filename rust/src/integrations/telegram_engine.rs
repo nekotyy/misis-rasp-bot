@@ -56,6 +56,10 @@ fn reset_user_id(update: &Value) -> Option<i64> {
     }
 }
 impl TelegramEngine {
+    pub fn is_awaiting_import_lessons(&self, user_id: i64) -> bool {
+        self.admin.awaiting_import_lessons.contains(&user_id)
+    }
+
     pub fn handle(
         &mut self,
         db: &mut Connection,
@@ -563,6 +567,42 @@ pub async fn poll_iteration_with_parser(
 
 /// Обрабатывает уже полученные обновления, чтобы ожидание сети можно было
 /// выполнять без удержания общей блокировки подключения SQLite.
+/// Импорт пар из JSON-файла: Telegram присылает документ, а не текст.
+/// Документ скачивается до обработки и подменяет текст сообщения.
+async fn load_import_document(
+    update: &mut Value,
+    engine: &TelegramEngine,
+    api: &crate::notification::ApiTransport,
+) -> Result<Option<String>, String> {
+    let Some(message) = update.get("message") else {
+        return Ok(None);
+    };
+    let Some(from_id) = message.pointer("/from/id").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    let Some(file_id) = message
+        .pointer("/document/file_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    if !engine.is_awaiting_import_lessons(from_id) {
+        return Ok(None);
+    }
+    let bytes = api.get_telegram_document(&file_id).await?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        "Не удалось прочитать документ: файл не в UTF-8. Пришли JSON-текст сообщением.".to_string()
+    })?;
+    if text.trim().is_empty() {
+        return Err("Пришли JSON-файл или отправь JSON-текст сообщением.".into());
+    }
+    if let Some(object) = update.get_mut("message").and_then(Value::as_object_mut) {
+        object.insert("text".into(), Value::String(text));
+    }
+    Ok(Some("document".into()))
+}
+
 pub async fn process_poll_updates(
     poll: &mut crate::telegram_poll::TelegramLongPoll,
     api: &crate::notification::ApiTransport,
@@ -573,7 +613,7 @@ pub async fn process_poll_updates(
     updates: Vec<Value>,
 ) -> Result<PollOutcome, PollError> {
     let mut processed = 0;
-    for update in updates {
+    for mut update in updates {
         let from_id = update
             .pointer("/callback_query/from/id")
             .or_else(|| update.pointer("/message/from/id"))
@@ -673,6 +713,31 @@ pub async fn process_poll_updates(
                         }
                     }
                 }
+            }
+        }
+
+        match load_import_document(&mut update, engine, api).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {}
+            Err(error) => {
+                let chat_id = update.pointer("/message/chat/id").and_then(Value::as_i64);
+                let update_id = update.get("update_id").and_then(Value::as_i64);
+                if let (Some(chat_id), Some(update_id)) = (chat_id, update_id) {
+                    let actions = vec![BotAction {
+                        method: "sendMessage".into(),
+                        payload: serde_json::json!({
+                            "chat_id": chat_id,
+                            "text": format!("<b>Ошибка обработки JSON:</b>\n{}", crate::format::escape_html(&error)),
+                            "parse_mode": "HTML"
+                        }),
+                    }];
+                    enqueue_actions(db, update_id, &actions, context.timestamp)
+                        .map_err(|error| PollError::Handler(Box::new(error)))?;
+                }
+                if poll.acknowledge(&update) {
+                    processed += 1;
+                }
+                continue;
             }
         }
 
