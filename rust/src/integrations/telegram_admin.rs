@@ -243,21 +243,21 @@ impl AdminFlow {
                         self.json_import_drafts.insert(user.user_id, import_result);
                         let kb = json!({
                             "inline_keyboard": [
-                                [{"text": "📢 Подтвердить и разослать", "callback_data": "admin:ocr_summary_confirm"}],
-                                [{"text": "💾 Сохранить без рассылки", "callback_data": "admin:ocr_summary_confirm_silent"}],
-                                [{"text": "◀️ Отменить", "callback_data": "admin:sec:schedule"}]
+                                [{"text": "Подтвердить и разослать", "callback_data": "admin:ocr_summary_confirm"}],
+                                [{"text": "Сохранить без рассылки", "callback_data": "admin:ocr_summary_confirm_silent"}],
+                                [{"text": "Отменить", "callback_data": "admin:ocr_summary_cancel"}]
                             ]
                         });
                         return Ok(Some(vec![send_message(chat_id, &preview, Some(kb))]));
                     }
                     Err(err) => {
                         let err_text = format!(
-                            "❌ <b>Ошибка при разборе JSON:</b>\n\n<code>{}</code>\n\nПришли исправленный JSON или отмени импорт:",
+                            "<b>Ошибка при разборе JSON:</b>\n\n<code>{}</code>\n\nПришли исправленный JSON или отмени импорт:",
                             crate::format::escape_html(&err)
                         );
                         let kb = json!({
                             "inline_keyboard": [
-                                [{"text": "◀️ Отменить", "callback_data": "admin:sec:schedule"}]
+                                [{"text": "Отменить", "callback_data": "admin:ocr_summary_cancel"}]
                             ]
                         });
                         return Ok(Some(vec![send_message(chat_id, &err_text, Some(kb))]));
@@ -290,6 +290,7 @@ impl AdminFlow {
                     | "baseline"
                     | "refresh"
                     | "broadcast"
+                    | "broadcast_confirm"
                     | "broadcast_send"
                     | "counter_sync"
                     | "sec:service"
@@ -330,23 +331,23 @@ impl AdminFlow {
         if let Some(sec) = action.strip_prefix("sec:") {
             let (text, kb) = match sec {
                 "monitor" => (
-                    "<b>Мониторинг</b>\n───────────────────────────\nВыбери пункт мониторинга:",
+                    "<b>Мониторинг</b>\nСтатус бота, ошибки, последние изменения, группы и статистика по курсам.",
                     admin_monitor_keyboard(),
                 ),
                 "schedule" => (
-                    "<b>Расписание и источники</b>\n───────────────────────────\nУправление источниками и эталонами:",
+                    "<b>Расписание и OCR</b>\nПерепарсинг с сайта, эталоны и загрузка расписания по фото или JSON.",
                     admin_schedule_keyboard(),
                 ),
                 "counters" => (
-                    "<b>Счётчики пар</b>\n───────────────────────────\nСинхронизация и выгрузка статистики пар:",
+                    "<b>Счётчики пар</b>\nРучной подсчёт и правка счётчиков по группам.",
                     admin_counters_keyboard(),
                 ),
                 "people" => (
-                    "<b>Пользователи и рассылки</b>\n───────────────────────────\nУправление пользователями и массовые рассылки:",
+                    "<b>Пользователи и рассылки</b>\nПоиск пользователей и рассылки сообщений.",
                     admin_people_keyboard(),
                 ),
                 "service" => (
-                    "<b>Служебное меню</b>\n───────────────────────────\nОперации с базой данных и обслуживание:",
+                    "<b>Служебное</b>\nВыгрузка и очистка базы данных.",
                     admin_service_keyboard(),
                 ),
                 _ => return Ok(vec![answer_callback(callback_id, None, false)]),
@@ -376,9 +377,10 @@ impl AdminFlow {
         }
 
         if action == "daily_errors" {
-            let text = "<b>Ошибки за день</b>\n───────────────────────────\nЗа последние 24 часа критических сбоев доставки не зафиксировано.";
+            let date = context.now.date().format("%Y-%m-%d").to_string();
+            let (text, kb) = daily_errors_report(tx, &date)?;
             return Ok(vec![
-                edit_or_send(chat_id, message_id, text, Some(admin_back_keyboard())),
+                edit_or_send(chat_id, message_id, &text, Some(kb)),
                 answer_callback(callback_id, None, false),
             ]);
         }
@@ -483,12 +485,26 @@ impl AdminFlow {
             );
             let kb = json!({
                 "inline_keyboard": [
-                    [{"text": "◀️ Отменить", "callback_data": "admin:sec:schedule"}]
+                    [{"text": "Отменить", "callback_data": "admin:ocr_summary_cancel"}]
                 ]
             });
             return Ok(vec![
                 edit_or_send(chat_id, message_id, prompt, Some(kb)),
                 answer_callback(callback_id, None, false),
+            ]);
+        }
+
+        if action == "ocr_summary_cancel" {
+            self.json_import_drafts.remove(&user.user_id);
+            self.awaiting_json_import.remove(&user.user_id);
+            return Ok(vec![
+                edit_or_send(
+                    chat_id,
+                    message_id,
+                    "<b>Расписание и OCR</b>\nПерепарсинг с сайта, эталоны и загрузка расписания по фото или JSON.",
+                    Some(admin_schedule_keyboard()),
+                ),
+                answer_callback(callback_id, Some("Импорт отменён"), false),
             ]);
         }
 
@@ -505,8 +521,7 @@ impl AdminFlow {
                 ) {
                     Ok(count) => {
                         let text = format!(
-                            "✅ <b>Импорт успешно завершён!</b>\n\n• Обновлено групп: <b>{count}</b>\n• Всего пар: <b>{}</b>\n• Оповещение подписчиков: <b>{}</b>",
-                            draft.total_lessons,
+                            "<b>Импорт успешно завершён!</b>\n\n• Обновлено групп: <b>{count}</b>\n• Всего пар: <b>{}</b>\n• Оповещение подписчиков: <b>{}</b>",                            draft.total_lessons,
                             if notify { "Да" } else { "Нет (тихий режим)" },
                         );
                         return Ok(vec![
@@ -521,7 +536,7 @@ impl AdminFlow {
                     }
                     Err(err) => {
                         let text = format!(
-                            "❌ <b>Ошибка при сохранении расписания:</b>\n\n<code>{}</code>",
+                            "<b>Ошибка при сохранении расписания:</b>\n\n<code>{}</code>",
                             crate::format::escape_html(&err.to_string())
                         );
                         return Ok(vec![
@@ -536,7 +551,7 @@ impl AdminFlow {
                     }
                 }
             } else {
-                let text = "⚠️ Данные импорта устарели. Пришлите JSON заново.";
+                let text = "Данные импорта устарели. Пришлите JSON заново.";
                 return Ok(vec![
                     edit_or_send(chat_id, message_id, text, Some(admin_schedule_keyboard())),
                     answer_callback(callback_id, None, false),
@@ -548,10 +563,10 @@ impl AdminFlow {
         if action == "broadcast" {
             self.awaiting_broadcast.insert(user.user_id);
             self.broadcast_drafts.remove(&user.user_id);
-            let prompt = "<b>Массовая рассылка</b>\n───────────────────────────\nОтправь сообщение с текстом рассылки. Поддерживается форматирование Telegram HTML.";
+            let prompt = "<b>Массовая рассылка</b>\n───────────────────────────\nОтправьте текст сообщения для рассылки одним сообщением.\nПосле отправки текста откроется окно настройки параметров и предпросмотра.\n\nДля отмены используйте кнопку «Отменить».";
             let kb = json!({
                 "inline_keyboard": [
-                    [{"text": "❌ Отмена", "callback_data": "admin:broadcast_cancel"}]
+                    [{"text": "Отменить", "callback_data": "admin:broadcast_cancel"}]
                 ]
             });
             return Ok(vec![
@@ -603,18 +618,25 @@ impl AdminFlow {
             ]);
         }
 
-        if action == "broadcast_send" {
+        if matches!(
+            action,
+            "broadcast_confirm"
+                | "broadcast_send"
+                | "broadcast_send_all"
+                | "broadcast_send_tg"
+                | "broadcast_send_vk"
+        ) {
             let Some(draft) = self.broadcast_drafts.remove(&user.user_id) else {
                 return Ok(vec![answer_callback(
                     callback_id,
-                    Some("Сначала отправь текст рассылки."),
+                    Some("Сначала пришли текст рассылки."),
                     true,
                 )]);
             };
             if draft.text.trim().is_empty() {
                 return Ok(vec![answer_callback(
                     callback_id,
-                    Some("Текст рассылки не может быть пустым."),
+                    Some("Сначала пришли текст рассылки."),
                     true,
                 )]);
             }
@@ -645,7 +667,7 @@ impl AdminFlow {
                     &success_text,
                     Some(admin_back_keyboard()),
                 ),
-                answer_callback(callback_id, Some("Рассылка отправлена"), false),
+                answer_callback(callback_id, Some("Рассылка запущена"), false),
             ]);
         }
 
@@ -657,9 +679,90 @@ pub fn format_admin_panel() -> String {
     [
         "<b>Панель администратора</b>",
         "───────────────────────────",
-        "Выбери раздел для управления ботом:",
+        "Выбери раздел.",
     ]
     .join("\n")
+}
+
+fn component_title(component: &str) -> &str {
+    match component {
+        "schedule_site" => "Сайт расписания МИСИС",
+        "schedule_sync" => "Синхронизация расписания",
+        "rabbitmq" => "RabbitMQ Брокер",
+        "web_dashboard" => "Веб-дашборд (Борда)",
+        "telegram" => "Telegram Bot API",
+        "vk" => "VK Bot API",
+        "database" => "База данных SQLite",
+        "scheduler" => "Фоновый планировщик",
+        "delivery" => "Служба доставки уведомлений",
+        "delivery_outbox" => "Надёжная очередь исходящих сообщений",
+        "ocr" => "Распознавание расписания с фото",
+        "vk_polling" => "Приём сообщений VK (long poll)",
+        "telegram_polling" => "Приём сообщений Telegram (polling)",
+        other => other,
+    }
+}
+
+/// Отчёт об ошибках дня в том же виде, что `format_daily_errors_report`.
+fn daily_errors_report(
+    conn: &rusqlite::Connection,
+    date: &str,
+) -> rusqlite::Result<(String, Value)> {
+    use crate::format::escape_html;
+    let summary = crate::database::daily_errors_summary(conn, date)?;
+    let errors = crate::database::daily_errors(conn, date, 30)?;
+    let mut lines = vec![
+        format!("<b>Ошибки и сбои за сегодня ({date})</b>"),
+        "───────────────────────────".to_string(),
+        format!(
+            "• <b>Всего ошибок:</b> <b>{}</b> (Службы/системы: {}, Доставка: {})",
+            summary.total, summary.system, summary.delivery
+        ),
+    ];
+    if !summary.by_component.is_empty() {
+        let parts: Vec<String> = summary
+            .by_component
+            .iter()
+            .map(|(component, count)| format!("{}: <b>{count}</b>", component_title(component)))
+            .collect();
+        lines.push(format!("• <b>Службы:</b> {}", parts.join(", ")));
+    }
+    if !summary.by_platform.is_empty() {
+        let parts: Vec<String> = summary
+            .by_platform
+            .iter()
+            .map(|(platform, count)| format!("{}: <b>{count}</b>", platform.to_uppercase()))
+            .collect();
+        lines.push(format!("• <b>Доставка:</b> {}", parts.join(", ")));
+    }
+    lines.push("───────────────────────────".to_string());
+    if errors.is_empty() {
+        lines.push("<i>За сегодня ошибок не зафиксировано. Все службы работают штатно.</i>".into());
+        return Ok((lines.join("\n"), admin_daily_errors_keyboard()));
+    }
+    lines.push("<b>Последние события:</b>".into());
+    for (index, error) in errors.iter().take(15).enumerate() {
+        let time = error
+            .created_at
+            .split('T')
+            .nth(1)
+            .map(|value| value.chars().take(8).collect::<String>())
+            .unwrap_or_else(|| error.created_at.clone());
+        let title = if error.system {
+            component_title(&error.component).to_string()
+        } else {
+            error.platform.to_uppercase()
+        };
+        lines.push(format!(
+            "{}. <b>[{time}]</b> <b>{title}</b>: <code>{}</code>",
+            index + 1,
+            escape_html(&error.message)
+        ));
+    }
+    if errors.len() > 15 {
+        lines.push(format!("\n<i>... и ещё {} событий.</i>", errors.len() - 15));
+    }
+    Ok((lines.join("\n"), admin_daily_errors_keyboard()))
 }
 
 pub fn format_admin_status_report(stats: &crate::database::AdminStatusSummary) -> String {
@@ -694,19 +797,24 @@ fn format_broadcast_preview(text: &str, plat: &str, aud: &str) -> String {
     let plat_str = match plat {
         "telegram" => "Telegram",
         "vk" => "ВКонтакте",
-        _ => "Все (TG + VK)",
+        _ => "Глобально (везде)",
     };
     let aud_str = match aud {
-        "students" => "Студенты",
-        "teachers" => "Преподаватели",
-        _ => "Все пользователи",
+        "students" => "Студентам",
+        "teachers" => "Преподавателям",
+        _ => "Всем пользователям",
     };
-    format!(
-        "<b>Предпросмотр рассылки</b>\n───────────────────────────\n\
-        Платформа: <b>{plat_str}</b>\n\
-        Получатели: <b>{aud_str}</b>\n\n\
-        <b>Текст сообщения:</b>\n{text}"
-    )
+    [
+        "<b>Предпросмотр рассылки</b>".to_string(),
+        "───────────────────────────".to_string(),
+        "<b>Параметры отправки:</b>".to_string(),
+        format!("• Платформа: <b>{plat_str}</b>."),
+        format!("• Аудитория: <b>{aud_str}</b>."),
+        "───────────────────────────".to_string(),
+        "<b>Текст сообщения:</b>".to_string(),
+        crate::format::escape_html(text),
+    ]
+    .join("\n")
 }
 
 fn format_users_page(
@@ -753,18 +861,18 @@ pub fn admin_main_keyboard() -> Value {
     json!({
         "inline_keyboard": [
             [
-                {"text": "📊 Мониторинг", "callback_data": "admin:sec:monitor"},
-                {"text": "📅 Расписание", "callback_data": "admin:sec:schedule"}
+                {"text": "Мониторинг", "callback_data": "admin:sec:monitor"},
+                {"text": "Расписание и OCR", "callback_data": "admin:sec:schedule"}
             ],
             [
-                {"text": "🔢 Счётчики пар", "callback_data": "admin:sec:counters"},
-                {"text": "👥 Пользователи", "callback_data": "admin:sec:people"}
+                {"text": "Счётчики пар", "callback_data": "admin:sec:counters"},
+                {"text": "Пользователи и рассылки", "callback_data": "admin:sec:people"}
             ],
             [
-                {"text": "🛠 Служебное", "callback_data": "admin:sec:service"}
+                {"text": "Служебное", "callback_data": "admin:sec:service"}
             ],
             [
-                {"text": "❌ Закрыть админку", "callback_data": "admin:close"}
+                {"text": "Закрыть админку", "callback_data": "admin:close"}
             ]
         ]
     })
@@ -773,12 +881,12 @@ pub fn admin_main_keyboard() -> Value {
 pub fn admin_limited_keyboard() -> Value {
     json!({
         "inline_keyboard": [
-            [{"text": "📊 Мониторинг", "callback_data": "admin:sec:monitor"}],
+            [{"text": "Мониторинг", "callback_data": "admin:sec:monitor"}],
             [
-                {"text": "🔄 Перепарсить", "callback_data": "admin:refresh"},
-                {"text": "👥 Пользователи", "callback_data": "admin:users"}
+                {"text": "Перепарсить", "callback_data": "admin:refresh"},
+                {"text": "Пользователи", "callback_data": "admin:users"}
             ],
-            [{"text": "❌ Закрыть админку", "callback_data": "admin:close"}]
+            [{"text": "Закрыть админку", "callback_data": "admin:close"}]
         ]
     })
 }
@@ -787,14 +895,14 @@ pub fn admin_monitor_keyboard() -> Value {
     json!({
         "inline_keyboard": [
             [
-                {"text": "ℹ️ Статус", "callback_data": "admin:status"},
-                {"text": "⚠️ Ошибки за день", "callback_data": "admin:daily_errors"}
+                {"text": "Статус", "callback_data": "admin:status"},
+                {"text": "Ошибки за день", "callback_data": "admin:daily_errors"}
             ],
             [
-                {"text": "📱 Статистика Mini App", "callback_data": "admin:miniapp_stats"}
+                {"text": "Статистика Mini App", "callback_data": "admin:miniapp_stats"}
             ],
             [
-                {"text": "◀️ Назад в админку", "callback_data": "admin:back"}
+                {"text": "« Назад в меню", "callback_data": "admin:back"}
             ]
         ]
     })
@@ -804,14 +912,14 @@ pub fn admin_schedule_keyboard() -> Value {
     json!({
         "inline_keyboard": [
             [
-                {"text": "🔄 Перепарсить", "callback_data": "admin:refresh"},
-                {"text": "💾 Сохранить эталон", "callback_data": "admin:baseline"}
+                {"text": "Перепарсить", "callback_data": "admin:refresh"},
+                {"text": "Сохранить эталон", "callback_data": "admin:baseline"}
             ],
             [
-                {"text": "📥 Импорт OCR JSON", "callback_data": "admin:ocr_json_import"}
+                {"text": "Импорт OCR JSON", "callback_data": "admin:ocr_json_import"}
             ],
             [
-                {"text": "◀️ Назад в админку", "callback_data": "admin:back"}
+                {"text": "« Назад в меню", "callback_data": "admin:back"}
             ]
         ]
     })
@@ -821,10 +929,10 @@ pub fn admin_counters_keyboard() -> Value {
     json!({
         "inline_keyboard": [
             [
-                {"text": "🔄 Синхронизация пар", "callback_data": "admin:counter_sync"}
+                {"text": "Ручной подсчёт", "callback_data": "admin:counter_sync"}
             ],
             [
-                {"text": "◀️ Назад в админку", "callback_data": "admin:back"}
+                {"text": "« Назад в меню", "callback_data": "admin:back"}
             ]
         ]
     })
@@ -834,11 +942,11 @@ pub fn admin_people_keyboard() -> Value {
     json!({
         "inline_keyboard": [
             [
-                {"text": "👥 Пользователи", "callback_data": "admin:users"},
-                {"text": "📢 Массовая рассылка", "callback_data": "admin:broadcast"}
+                {"text": "Пользователи", "callback_data": "admin:users"},
+                {"text": "Разослать", "callback_data": "admin:broadcast"}
             ],
             [
-                {"text": "◀️ Назад в админку", "callback_data": "admin:back"}
+                {"text": "« Назад в меню", "callback_data": "admin:back"}
             ]
         ]
     })
@@ -848,10 +956,10 @@ pub fn admin_service_keyboard() -> Value {
     json!({
         "inline_keyboard": [
             [
-                {"text": "🧹 Очистить БД", "callback_data": "admin:cleandb"}
+                {"text": "Очистить БД", "callback_data": "admin:cleandb"}
             ],
             [
-                {"text": "◀️ Назад в админку", "callback_data": "admin:back"}
+                {"text": "« Назад в меню", "callback_data": "admin:back"}
             ]
         ]
     })
@@ -860,40 +968,44 @@ pub fn admin_service_keyboard() -> Value {
 pub fn admin_back_keyboard() -> Value {
     json!({
         "inline_keyboard": [
-            [{"text": "◀️ Назад в админку", "callback_data": "admin:back"}]
+            [{"text": "« Назад в меню", "callback_data": "admin:back"}]
+        ]
+    })
+}
+
+fn admin_daily_errors_keyboard() -> Value {
+    json!({
+        "inline_keyboard": [
+            [
+                {"text": "« Назад к статусу", "callback_data": "admin:status"},
+                {"text": "« Назад в меню", "callback_data": "admin:back"}
+            ]
         ]
     })
 }
 
 fn broadcast_preview_keyboard(plat: &str, aud: &str) -> Value {
-    let plat_btn = match plat {
-        "telegram" => "📱 Платформа: TG",
-        "vk" => "🌐 Платформа: VK",
-        _ => "🌐 Платформа: Все",
+    let mark = |active: bool, label: &str| {
+        if active {
+            format!("[x] {label}")
+        } else {
+            label.to_string()
+        }
     };
-    let next_plat = match plat {
-        "all" => "telegram",
-        "telegram" => "vk",
-        _ => "all",
-    };
-
-    let aud_btn = match aud {
-        "students" => "🎓 Аудитория: Студенты",
-        "teachers" => "👨‍🏫 Аудитория: Преподаватели",
-        _ => "👥 Аудитория: Все",
-    };
-    let next_aud = match aud {
-        "all" => "students",
-        "students" => "teachers",
-        _ => "all",
-    };
-
     json!({
         "inline_keyboard": [
-            [{"text": plat_btn, "callback_data": format!("admin:broadcast_plat:{next_plat}")}],
-            [{"text": aud_btn, "callback_data": format!("admin:broadcast_aud:{next_aud}")}],
-            [{"text": "🚀 Отправить рассылку", "callback_data": "admin:broadcast_send"}],
-            [{"text": "❌ Отмена", "callback_data": "admin:broadcast_cancel"}]
+            [
+                {"text": mark(plat == "all", "Везде"), "callback_data": "admin:broadcast_plat:all"},
+                {"text": mark(plat == "telegram", "В ТГ"), "callback_data": "admin:broadcast_plat:telegram"},
+                {"text": mark(plat == "vk", "В ВК"), "callback_data": "admin:broadcast_plat:vk"}
+            ],
+            [
+                {"text": mark(aud == "all", "Всем"), "callback_data": "admin:broadcast_aud:all"},
+                {"text": mark(aud == "students", "Студентам"), "callback_data": "admin:broadcast_aud:students"},
+                {"text": mark(aud == "teachers", "Преподавателям"), "callback_data": "admin:broadcast_aud:teachers"}
+            ],
+            [{"text": "Подтвердить", "callback_data": "admin:broadcast_confirm"}],
+            [{"text": "Отменить", "callback_data": "admin:broadcast_cancel"}]
         ]
     })
 }
@@ -901,22 +1013,26 @@ fn broadcast_preview_keyboard(plat: &str, aud: &str) -> Value {
 fn users_pagination_keyboard(page: usize, total_pages: usize, filter: &str) -> Value {
     let mut nav_row = Vec::new();
     if page > 0 {
-        nav_row.push(json!({"text": "◀️ Назад", "callback_data": format!("admin:users:{filter}:{}", page - 1)}));
+        nav_row.push(
+            json!({"text": "<", "callback_data": format!("admin:users:{filter}:{}", page - 1)}),
+        );
     }
     if page + 1 < total_pages {
-        nav_row.push(json!({"text": "Вперёд ▶️", "callback_data": format!("admin:users:{filter}:{}", page + 1)}));
+        nav_row.push(
+            json!({"text": ">", "callback_data": format!("admin:users:{filter}:{}", page + 1)}),
+        );
     }
 
     let mut rows = vec![vec![
-        json!({"text": if filter == "all" { "• Все •" } else { "Все" }, "callback_data": "admin:users:all:0"}),
-        json!({"text": if filter == "tg" { "• TG •" } else { "TG" }, "callback_data": "admin:users:tg:0"}),
-        json!({"text": if filter == "vk" { "• VK •" } else { "VK" }, "callback_data": "admin:users:vk:0"}),
+        json!({"text": if filter == "all" { "[x] Все" } else { "Все" }, "callback_data": "admin:users:all:0"}),
+        json!({"text": if filter == "tg" { "[x] TG" } else { "TG" }, "callback_data": "admin:users:tg:0"}),
+        json!({"text": if filter == "vk" { "[x] VK" } else { "VK" }, "callback_data": "admin:users:vk:0"}),
     ]];
     if !nav_row.is_empty() {
         rows.push(nav_row);
     }
     rows.push(vec![
-        json!({"text": "◀️ Назад в админку", "callback_data": "admin:back"}),
+        json!({"text": "Назад в админку", "callback_data": "admin:back"}),
     ]);
 
     json!({"inline_keyboard": rows})

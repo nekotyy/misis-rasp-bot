@@ -233,6 +233,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Справочники преподавателей и аудиторий заполняются один раз, затем
+    // каталог групп обновляется раз в 90 дней и домётывает отделения каждые
+    // 30 минут — расписание заданий как в Python.
+    {
+        let catalog_parser = parser.clone();
+        let catalog_settings = settings_arc.clone();
+        let catalog_db = db_mutex.clone();
+        let catalog_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let college =
+                misis_rasp_core::group_catalog::college_origin(&catalog_settings.schedule_url);
+            match misis_rasp_core::catalog_jobs::bootstrap_search_targets(
+                &catalog_parser,
+                &college,
+                &catalog_settings.university_schedule_url,
+                &catalog_db,
+            )
+            .await
+            {
+                Ok(0) => {}
+                Ok(saved) => println!("Справочники поиска загружены: {saved}"),
+                Err(error) => eprintln!("Не удалось загрузить справочники поиска: {error}"),
+            }
+            misis_rasp_core::catalog_jobs::run(
+                catalog_parser,
+                catalog_settings,
+                catalog_db,
+                catalog_shutdown,
+            )
+            .await;
+        });
+    }
+
     if settings_arc.telegram_bot_token.is_empty() {
         println!("TELEGRAM_BOT_TOKEN не задан. Приём Telegram не запускается.");
     }

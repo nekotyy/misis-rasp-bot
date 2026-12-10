@@ -40,6 +40,7 @@ pub fn normalize_dashes(text: &str) -> String {
 }
 
 pub mod archive;
+pub mod catalog_jobs;
 pub mod domain;
 pub use domain::{calendar, diff, sources, subgroups, subscription};
 pub mod format;

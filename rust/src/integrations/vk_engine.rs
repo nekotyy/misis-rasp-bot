@@ -224,7 +224,7 @@ impl VkEngine {
                 }
                 Err(err) => {
                     let err_text = format!(
-                        "❌ <b>Ошибка при разборе JSON:</b>\n\n<code>{}</code>\n\nПришли исправленный JSON или нажми «Отменить»:",
+                        "<b>Ошибка при разборе JSON:</b>\n\n<code>{}</code>\n\nПришли исправленный JSON или нажми «Отменить»:",
                         crate::format::escape_html(&err)
                     );
                     let kb = vk_simple_keyboard(&[&["Отменить"]]);
@@ -248,7 +248,7 @@ impl VkEngine {
                 ) {
                     Ok(count) => {
                         let text = format!(
-                            "✅ <b>Импорт успешно завершён!</b>\n\n• Обновлено групп: <b>{count}</b>\n• Всего пар: <b>{}</b>\n• Оповещение подписчиков: <b>{}</b>",
+                            "<b>Импорт успешно завершён!</b>\n\n• Обновлено групп: <b>{count}</b>\n• Всего пар: <b>{}</b>\n• Оповещение подписчиков: <b>{}</b>",
                             draft.total_lessons,
                             if notify { "Да" } else { "Нет (тихий режим)" },
                         );
@@ -257,7 +257,7 @@ impl VkEngine {
                     }
                     Err(err) => {
                         let text = format!(
-                            "❌ <b>Ошибка при сохранении расписания:</b>\n\n<code>{}</code>",
+                            "<b>Ошибка при сохранении расписания:</b>\n\n<code>{}</code>",
                             crate::format::escape_html(&err.to_string())
                         );
                         let kb = vk_admin_schedule_keyboard();
@@ -265,7 +265,7 @@ impl VkEngine {
                     }
                 }
             } else {
-                let text = "⚠️ Данные импорта устарели. Пришлите JSON заново.";
+                let text = "Данные импорта устарели. Пришлите JSON заново.";
                 let kb = vk_admin_schedule_keyboard();
                 return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
             }
@@ -592,9 +592,9 @@ fn format_vk_settings(user: &UserRecord) -> String {
         .or(user.group_name.as_deref())
         .unwrap_or("не выбрана");
     let notifs = if user.homework_notifications_enabled {
-        "Включены ✅"
+        "включены"
     } else {
-        "Выключены ❌"
+        "выключены"
     };
     let subgroup = user
         .university_subgroup
@@ -646,14 +646,14 @@ pub fn vk_main_keyboard(has_sub: bool) -> Value {
 
 pub fn vk_settings_keyboard(user: &UserRecord) -> Value {
     let notif_label = if user.homework_notifications_enabled {
-        "🔔 Выключить уведомления"
+        "Отключить уведомления"
     } else {
-        "🔔 Включить уведомления"
+        "Включить уведомления"
     };
     let subgroup_label = match user.university_subgroup {
-        Some(1) => "👥 Подгруппа: 1 ➔ 2",
-        Some(2) => "👥 Подгруппа: 2 ➔ Все",
-        _ => "👥 Подгруппа: Все ➔ 1",
+        Some(1) => "Подгруппа: 1",
+        Some(2) => "Подгруппа: 2",
+        _ => "Выбрать подгруппу",
     };
 
     json!({
@@ -667,7 +667,7 @@ pub fn vk_settings_keyboard(user: &UserRecord) -> Value {
                 {"action": {"type": "callback", "label": subgroup_label, "payload": "{\"cmd\": \"settings:subgroup_toggle\"}"}, "color": "secondary"}
             ],
             [
-                {"action": {"type": "callback", "label": "◀️ В главное меню", "payload": "{\"cmd\": \"menu:main\"}"}, "color": "primary"}
+                {"action": {"type": "callback", "label": "Назад в меню", "payload": "{\"cmd\": \"menu:main\"}"}, "color": "primary"}
             ]
         ]
     })
@@ -746,7 +746,7 @@ pub fn vk_simple_keyboard(rows: &[&[&str]]) -> Value {
 pub fn vk_admin_main_keyboard() -> Value {
     vk_simple_keyboard(&[
         &["Мониторинг", "Расписание и OCR"],
-        &["Счётчики пар", "Пользователи"],
+        &["Счётчики пар", "Пользователи и рассылки"],
         &["Служебное"],
         &["Закрыть админку"],
     ])

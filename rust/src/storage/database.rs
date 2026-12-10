@@ -1058,8 +1058,111 @@ pub fn collect_admin_status(conn: &Connection) -> rusqlite::Result<AdminStatusSu
     Ok(summary)
 }
 
-/// Удаляет только старые технические журналы; `now` передаётся в UTC.
-/// Снимки расписания, очередь доставки и отметки событий очищаются отдельно.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DailyErrorsSummary {
+    pub total: i64,
+    pub system: i64,
+    pub delivery: i64,
+    pub by_component: Vec<(String, i64)>,
+    pub by_platform: Vec<(String, i64)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DailyErrorItem {
+    pub system: bool,
+    pub component: String,
+    pub platform: String,
+    pub message: String,
+    pub created_at: String,
+}
+
+/// Сводка ошибок за календарный день: технические записи и неуспешная
+/// доставка, как `get_daily_errors_summary` в Python.
+pub fn daily_errors_summary(
+    conn: &Connection,
+    date_prefix: &str,
+) -> rusqlite::Result<DailyErrorsSummary> {
+    let like = format!("{date_prefix}%");
+    let mut summary = DailyErrorsSummary::default();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT component, COUNT(*) FROM system_errors WHERE created_at LIKE ? GROUP BY component ORDER BY component",
+        )?;
+        let rows = stmt.query_map([&like], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (component, count) = row?;
+            summary.system += count;
+            summary.by_component.push((component, count));
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT platform, COUNT(*) FROM delivery_events WHERE status = 'failed' AND created_at LIKE ? GROUP BY platform ORDER BY platform",
+        )?;
+        let rows = stmt.query_map([&like], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (platform, count) = row?;
+            summary.delivery += count;
+            summary.by_platform.push((platform, count));
+        }
+    }
+    summary.total = summary.system + summary.delivery;
+    Ok(summary)
+}
+
+/// Последние ошибки дня в обратном хронологическом порядке.
+pub fn daily_errors(
+    conn: &Connection,
+    date_prefix: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<DailyErrorItem>> {
+    let like = format!("{date_prefix}%");
+    let limit = limit as i64;
+    let mut items = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(component, 'system'), COALESCE(message, 'Ошибка'), COALESCE(created_at, '') FROM system_errors WHERE created_at LIKE ? ORDER BY created_at DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![like, limit], |row| {
+            Ok(DailyErrorItem {
+                system: true,
+                component: row.get(0)?,
+                platform: String::new(),
+                message: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })?;
+        for row in rows {
+            items.push(row?);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT platform, COALESCE(error_text, 'Неизвестная ошибка доставки'), COALESCE(created_at, '') FROM delivery_events WHERE status = 'failed' AND created_at LIKE ? ORDER BY created_at DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![like, limit], |row| {
+            Ok(DailyErrorItem {
+                system: false,
+                component: String::new(),
+                platform: row.get(0)?,
+                message: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })?;
+        for row in rows {
+            items.push(row?);
+        }
+    }
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    items.truncate(limit as usize);
+    Ok(items)
+}
+
+/// Удаляет только старые технические журналы; `now` передаётся в UTC./// Снимки расписания, очередь доставки и отметки событий очищаются отдельно.
 pub fn cleanup_database(
     conn: &Connection,
     max_age_days: i64,
@@ -1672,5 +1775,33 @@ mod initialization_tests {
         assert_eq!(value, 1);
         let marker:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='telegram_processed_updates')",[],|r|r.get(0)).unwrap();
         assert!(!marker);
+    }
+
+    #[test]
+    fn daily_errors_are_scoped_to_the_day_and_sorted() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialize(&mut db).unwrap();
+        db.execute_batch(
+            "INSERT INTO system_errors(component,error_type,message,details,created_at) VALUES
+                ('telegram','Runtime','Бот упал','','2026-11-20T10:00:00'),
+                ('telegram','Runtime','Бот упал ещё раз','','2026-11-20T11:00:00'),
+                ('vk','Network','Сеть','','2026-11-19T23:00:00');
+             INSERT INTO delivery_events(campaign_type,platform,user_id,via_broker,status,attempt,error_text,created_at) VALUES
+                ('daily','telegram',42,0,'failed',3,'Forbidden','2026-11-20T12:00:00'),
+                ('daily','telegram',42,0,'sent',1,'','2026-11-20T12:30:00');",
+        )
+        .unwrap();
+        let summary = daily_errors_summary(&db, "2026-11-20").unwrap();
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.system, 2);
+        assert_eq!(summary.delivery, 1);
+        assert_eq!(summary.by_component, vec![("telegram".to_string(), 2)]);
+        assert_eq!(summary.by_platform, vec![("telegram".to_string(), 1)]);
+        let items = daily_errors(&db, "2026-11-20", 30).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].created_at, "2026-11-20T12:00:00");
+        assert!(!items[0].system);
+        assert_eq!(items[0].message, "Forbidden");
+        assert_eq!(items[2].created_at, "2026-11-20T10:00:00");
     }
 }
