@@ -27,6 +27,7 @@ const VK_SETUP_RETRY: Duration = Duration::from_secs(15);
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Запуск сервиса misis-rasp-bot на Rust...");
+    misis_rasp_core::admin_status::mark_started();
 
     let settings = Settings::from_env().unwrap_or_else(|e| {
         eprintln!("Ошибка загрузки конфигурации: {e}");

@@ -32,6 +32,34 @@ pub fn vk_age_seconds() -> Option<i64> {
     (value > 0).then(|| Utc::now().timestamp() - value)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthSnapshot {
+    pub site_ok: bool,
+    pub site_status_code: u16,
+    pub site_latency_ms: i64,
+    pub site_error: Option<String>,
+    pub db_ok: bool,
+    pub db_size_bytes: u64,
+    pub checked_at: String,
+}
+
+static LATEST: std::sync::OnceLock<std::sync::Mutex<Option<HealthSnapshot>>> =
+    std::sync::OnceLock::new();
+
+pub fn latest() -> Option<HealthSnapshot> {
+    LATEST
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+fn store_latest(snapshot: HealthSnapshot) {
+    let lock = LATEST.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(snapshot);
+    }
+}
+
 pub fn component_title(component: &str) -> &str {
     match component {
         "schedule_site" => "Сайт расписания МИСИС",
@@ -267,6 +295,15 @@ pub async fn run_monitor(
         }
         let site = check_site(&settings.schedule_url).await;
         let database = check_database(&settings.database_path);
+        store_latest(HealthSnapshot {
+            site_ok: site.ok,
+            site_status_code: site.status_code,
+            site_latency_ms: site.latency_ms,
+            site_error: site.error.clone(),
+            db_ok: database.ok,
+            db_size_bytes: database.size_bytes,
+            checked_at: Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        });
         let now = Utc::now();
         let mut alerts: Vec<(String, Alert)> = Vec::new();
         for alert in monitor.report(

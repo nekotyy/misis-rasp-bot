@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-use crate::database::{cleanup_database, collect_admin_status, list_all_users};
+use crate::database::{cleanup_database, list_all_users};
 use crate::notification::{enqueue_broadcast_in_transaction, Broadcast};
 use crate::telegram_engine::EngineContext;
 use crate::telegram_ui::BotAction;
@@ -451,10 +451,10 @@ impl AdminFlow {
         }
 
         if action == "status" {
-            let stats = collect_admin_status(tx)?;
-            let text = format_admin_status_report(&stats);
+            let text = crate::admin_status::build(tx, context.settings, context.now)
+                .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
             return Ok(vec![
-                edit_or_send(chat_id, message_id, &text, Some(admin_back_keyboard())),
+                edit_or_send(chat_id, message_id, &text, Some(admin_status_keyboard())),
                 answer_callback(callback_id, None, false),
             ]);
         }
@@ -2353,6 +2353,18 @@ pub fn admin_back_keyboard() -> Value {
     })
 }
 
+fn admin_status_keyboard() -> Value {
+    json!({
+        "inline_keyboard": [
+            [{"text": "Ошибки за день", "callback_data": "admin:daily_errors"}],
+            [
+                {"text": "Обновить", "callback_data": "admin:status"},
+                {"text": "« Назад в меню", "callback_data": "admin:back"}
+            ]
+        ]
+    })
+}
+
 fn admin_daily_errors_keyboard() -> Value {
     json!({
         "inline_keyboard": [
@@ -2591,7 +2603,7 @@ mod tests {
         let row4 = crate::outbox::get(&db, "telegram-update:604:0")
             .unwrap()
             .unwrap();
-        assert!(row4.payload_json.contains("Системный статус"));
+        assert!(row4.payload_json.contains("Статус бота"));
 
         // Callback admin:users
         let cb_users = json!({
