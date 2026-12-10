@@ -83,6 +83,33 @@ pub fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#x27;")
 }
+
+/// VK не понимает HTML-разметку Telegram: теги остались бы в тексте сообщения.
+/// Снимаем теги и разворачиваем сущности, которые ставит `escape_html`.
+pub fn html_to_plain(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<'
+            && matches!(chars.peek(), Some(next) if next.is_ascii_alphabetic() || *next == '/')
+        {
+            for skipped in chars.by_ref() {
+                if skipped == '>' {
+                    break;
+                }
+            }
+            continue;
+        }
+        result.push(ch);
+    }
+    result
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
 pub fn format_day(
     day: &DaySchedule,
     subgroup: Option<u32>,
@@ -499,5 +526,18 @@ mod glitch_tests {
         ));
         empty.days.clear();
         assert!(!looks_like_stale_site_glitch(Some(&previous), &empty, now));
+    }
+
+    #[test]
+    fn vk_text_drops_telegram_markup() {
+        assert_eq!(
+            super::html_to_plain("<b>Расписание</b> на <i>сегодня</i>"),
+            "Расписание на сегодня"
+        );
+        assert_eq!(
+            super::html_to_plain("<code>ИСП-25-1</code> &amp; 101 &lt;тест&gt;"),
+            "ИСП-25-1 & 101 <тест>"
+        );
+        assert_eq!(super::html_to_plain("5 < 6"), "5 < 6");
     }
 }

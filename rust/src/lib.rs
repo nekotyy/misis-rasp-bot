@@ -80,7 +80,7 @@ pub mod config;
 pub mod cron_sync;
 pub mod storage;
 pub mod web;
-pub use storage::{database, outbox};
+pub use storage::{admin_tasks, database, outbox};
 pub use web::{miniapp_auth, web_security, web_server};
 
 #[cfg(test)]

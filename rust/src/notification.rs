@@ -121,7 +121,7 @@ pub fn prepare_notification(
                 json!({"peer_id":user_id,"sticker_id":sticker,"random_id":vk_random_id(&prefix,"sticker")}),
             );
         }
-        let chunks = split_text(text, 4096);
+        let chunks = split_text(&crate::format::html_to_plain(text), 4096);
         let last = chunks.len() - 1;
         for (index, chunk) in chunks.into_iter().enumerate() {
             let mut payload = json!({"peer_id":user_id,"message":chunk,"random_id":vk_random_id(&prefix,&index.to_string())});

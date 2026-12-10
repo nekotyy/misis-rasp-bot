@@ -37,6 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = rusqlite::Connection::open(&settings.database_path)?;
     database::initialize(&mut conn)?;
     telegram_engine::ensure_schema(&conn)?;
+    misis_rasp_core::admin_tasks::ensure_schema(&conn)?;
     // Сеть каждого фонового задания не должна удерживать mutex веб-сервера.
     // Все подключения работают с той же проверенной базой в режиме WAL.
     let outbox_conn = database::connect_existing(&settings.database_path)?;
@@ -389,7 +390,131 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 5. Веб-сервер axum (порт 8000 или из PORT)
+    // 5. Работник административных задач: перепарсинг и эталоны требуют сети,
+    // поэтому выполняются вне транзакции события, а отчёт уходит в outbox.
+    {
+        let worker_db = db_mutex.clone();
+        let worker_scheduler = scheduler.clone();
+        let worker_shutdown = shutdown_rx.clone();
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("Не удалось запустить runtime административных задач: {error}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let mut shutdown = worker_shutdown;
+                loop {
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    let claimed = {
+                        let mut db = worker_db.lock().await;
+                        misis_rasp_core::admin_tasks::claim_next(
+                            &mut db,
+                            chrono::Utc::now().timestamp() as f64,
+                        )
+                        .ok()
+                        .flatten()
+                    };
+                    let Some(task) = claimed else { continue };
+                    let now = chrono::Utc::now();
+                    let (success, report) = match task.kind.as_str() {
+                        "refresh" => {
+                            let mut db = worker_db.lock().await;
+                            match worker_scheduler
+                                .sync_active_sources(
+                                    &mut db,
+                                    worker_scheduler.local_time(now),
+                                    now.timestamp() as f64,
+                                )
+                                .await
+                            {
+                                Ok(_) => (
+                                    true,
+                                    "Перепарсинг завершён: снимки активных источников обновлены."
+                                        .to_string(),
+                                ),
+                                Err(error) => (false, format!("Перепарсинг не удался: {error}")),
+                            }
+                        }
+                        "baseline" => {
+                            let mut db = worker_db.lock().await;
+                            match worker_scheduler
+                                .save_daily_baselines(&mut db, worker_scheduler.local_time(now))
+                                .await
+                            {
+                                Ok(_) => (true, "Эталоны активных групп сохранены.".to_string()),
+                                Err(error) => (false, format!("Эталоны не сохранены: {error}")),
+                            }
+                        }
+                        "counter_sync" => (
+                            false,
+                            "Ручной подсчёт пар ещё не перенесён в Rust.".to_string(),
+                        ),
+                        other => (false, format!("Неизвестная задача: {other}")),
+                    };
+                    let timestamp = chrono::Utc::now().timestamp() as f64;
+                    let mut db = worker_db.lock().await;
+                    if misis_rasp_core::admin_tasks::finish(
+                        &db, task.id, success, &report, timestamp,
+                    )
+                    .is_err()
+                    {
+                        eprintln!("Не удалось сохранить результат административной задачи");
+                    }
+                    let payload = if task.platform == "vk" {
+                        serde_json::json!({
+                            "peer_id": task.chat_id,
+                            "message": report,
+                            "random_id": task.id,
+                        })
+                    } else {
+                        serde_json::json!({"chat_id": task.chat_id, "text": report})
+                    };
+                    let method = if task.platform == "vk" {
+                        "messages.send"
+                    } else {
+                        "sendMessage"
+                    };
+                    let started =
+                        db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
+                    if let Ok(tx) = started {
+                        let metadata = serde_json::json!({"campaign_type": "admin_task"});
+                        let delivery = misis_rasp_core::outbox::Delivery {
+                            id: &format!("admin-task:{}", task.id),
+                            platform: &task.platform,
+                            peer: &task.chat_id,
+                            method,
+                            payload: &payload,
+                            metadata: &metadata,
+                            ttl: 86400.0,
+                        };
+                        if misis_rasp_core::outbox::enqueue_in_transaction(
+                            &tx,
+                            &[delivery],
+                            timestamp,
+                        )
+                        .is_ok()
+                        {
+                            let _ = tx.commit();
+                        }
+                    }
+                }
+            });
+        });
+    }
+    // 6. Веб-сервер axum (порт 8000 или из PORT)
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8000".into())
         .parse::<u16>()

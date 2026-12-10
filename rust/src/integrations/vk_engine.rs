@@ -272,10 +272,148 @@ impl VkEngine {
         }
 
         if normalized == "мониторинг" && is_admin {
+            let text = "<b>Мониторинг</b>\n\nСтатус бота, ошибки, последние изменения, группы и статистика по курсам.";
+            let kb = vk_admin_monitor_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
+        if normalized == "статус" && is_admin {
             let stats = crate::database::collect_admin_status(tx)?;
             let text = crate::telegram_admin::format_admin_status_report(&stats);
-            let kb = vk_simple_keyboard(&[&["Назад в админку"]]);
+            let kb = vk_admin_monitor_keyboard();
             return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
+        }
+
+        if normalized == "ошибки за день" && is_admin {
+            let date = context.now.date().format("%Y-%m-%d").to_string();
+            let summary = crate::database::daily_errors_summary(tx, &date)?;
+            let errors = crate::database::daily_errors(tx, &date, 15)?;
+            let mut lines = vec![
+                format!("Ошибки и сбои за сегодня ({date})"),
+                "───────────────────────────".to_string(),
+                format!(
+                    "• Всего ошибок: {} (Службы: {}, Доставка: {})",
+                    summary.total, summary.system, summary.delivery
+                ),
+            ];
+            if !summary.by_component.is_empty() {
+                let parts: Vec<String> = summary
+                    .by_component
+                    .iter()
+                    .map(|(component, count)| format!("{component}: {count}"))
+                    .collect();
+                lines.push(format!("• Службы: {}", parts.join(", ")));
+            }
+            if !summary.by_platform.is_empty() {
+                let parts: Vec<String> = summary
+                    .by_platform
+                    .iter()
+                    .map(|(platform, count)| format!("{}: {count}", platform.to_uppercase()))
+                    .collect();
+                lines.push(format!("• Доставка: {}", parts.join(", ")));
+            }
+            lines.push("───────────────────────────".to_string());
+            if errors.is_empty() {
+                lines
+                    .push("За сегодня ошибок не зафиксировано. Все службы работают штатно.".into());
+            } else {
+                lines.push("Последние события:".into());
+                for (index, error) in errors.iter().enumerate() {
+                    let time = error
+                        .created_at
+                        .split('T')
+                        .nth(1)
+                        .map(|value| value.chars().take(8).collect::<String>())
+                        .unwrap_or_else(|| error.created_at.clone());
+                    let title = if error.system {
+                        error.component.clone()
+                    } else {
+                        error.platform.to_uppercase()
+                    };
+                    lines.push(format!(
+                        "{}. [{time}] {title}: {}",
+                        index + 1,
+                        error.message
+                    ));
+                }
+            }
+            let kb = vk_admin_monitor_keyboard();
+            return Ok(Some(vec![vk_send_message(
+                peer_id,
+                &lines.join("\n"),
+                Some(kb),
+            )]));
+        }
+
+        if normalized == "статистика mini app" && is_admin {
+            let stats = crate::database::collect_miniapp_stats(tx, context.now)?;
+            let text = crate::telegram_donate::format_miniapp_stats_report(&stats, now);
+            let kb = vk_admin_monitor_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
+        }
+
+        if normalized == "счётчики пар" && is_admin {
+            let text = "<b>Счётчики пар</b>\n\nРучной подсчёт и правка счётчиков по группам.";
+            let kb = vk_admin_counters_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
+        if normalized == "пользователи и рассылки" && is_admin {
+            let text =
+                "<b>Пользователи и рассылки</b>\n\nПоиск пользователей и рассылки сообщений.";
+            let kb = vk_admin_people_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
+        if normalized == "пользователи" && is_admin {
+            let stats = crate::database::collect_admin_status(tx)?;
+            let text = format!(
+                "<b>Пользователи</b>\n───────────────────────────\nВсего: <b>{}</b>\n• Telegram: <b>{}</b>\n• ВКонтакте: <b>{}</b>",
+                stats.total_users, stats.telegram_users, stats.vk_users
+            );
+            let kb = vk_admin_people_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
+        }
+
+        if normalized == "разослать" && is_admin {
+            let text = "Рассылка из VK ещё не перенесена. Пока используй Telegram-админку.";
+            let kb = vk_admin_people_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
+        if normalized == "служебное" && is_admin {
+            let text = "<b>Служебное</b>\n\nВыгрузка и очистка базы данных.";
+            let kb = vk_admin_service_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
+        }
+
+        if normalized == "очистить бд" && is_admin {
+            let now_text = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+            let cleaned = crate::database::cleanup_database(tx, 14, &now_text)?;
+            let text = format!(
+                "<b>Очистка базы завершена!</b>\n\nУдалено устаревших записей: <b>{cleaned}</b>."
+            );
+            let kb = vk_admin_service_keyboard();
+            return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
+        }
+
+        if matches!(
+            normalized.as_str(),
+            "перепарсить" | "сохранить эталон" | "ручной подсчёт"
+        ) && is_admin
+        {
+            let kind = match normalized.as_str() {
+                "перепарсить" => "refresh",
+                "сохранить эталон" => "baseline",
+                _ => "counter_sync",
+            };
+            crate::admin_tasks::enqueue(tx, kind, "vk", &peer_id.to_string(), context.timestamp)?;
+            let text = "Задача поставлена в очередь. Пришлю отчёт после выполнения.";
+            let kb = match kind {
+                "refresh" | "baseline" => vk_admin_schedule_keyboard(),
+                _ => vk_admin_counters_keyboard(),
+            };
+            return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));
         }
 
         // 1. Команды старта / меню
@@ -674,6 +812,8 @@ pub fn vk_settings_keyboard(user: &UserRecord) -> Value {
 }
 
 pub fn vk_send_message(peer_id: i64, text: &str, keyboard: Option<Value>) -> BotAction {
+    // VK не понимает HTML-разметку Telegram: отправляем очищенный текст.
+    let text = crate::format::html_to_plain(text);
     let digest = Sha256::digest(format!("{peer_id}:{text}").as_bytes());
     let mut num_bytes = [0u8; 8];
     num_bytes.copy_from_slice(&digest[..8]);
@@ -758,6 +898,26 @@ pub fn vk_admin_schedule_keyboard() -> Value {
         &["Импорт OCR JSON"],
         &["Назад в админку"],
     ])
+}
+
+pub fn vk_admin_monitor_keyboard() -> Value {
+    vk_simple_keyboard(&[
+        &["Статус", "Ошибки за день"],
+        &["Статистика Mini App"],
+        &["Назад в админку"],
+    ])
+}
+
+pub fn vk_admin_counters_keyboard() -> Value {
+    vk_simple_keyboard(&[&["Ручной подсчёт"], &["Назад в админку"]])
+}
+
+pub fn vk_admin_people_keyboard() -> Value {
+    vk_simple_keyboard(&[&["Пользователи", "Разослать"], &["Назад в админку"]])
+}
+
+pub fn vk_admin_service_keyboard() -> Value {
+    vk_simple_keyboard(&[&["Очистить БД"], &["Назад в админку"]])
 }
 
 #[cfg(test)]
@@ -1094,5 +1254,70 @@ mod tests {
             snap.content.days[0].lessons[0].subject,
             "Программирование на Rust"
         );
+    }
+
+    #[test]
+    fn vk_messages_never_contain_html_markup() {
+        let action = vk_send_message(1, "<b>Привет</b> &amp; <i>пока</i>", None);
+        assert_eq!(action.payload["message"], "Привет & пока");
+    }
+
+    #[test]
+    fn vk_admin_sections_and_tasks_do_not_dead_end() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        crate::admin_tasks::ensure_schema(&db).unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_vk_id = Some(777);
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = VkEngine::default();
+        for (text, expected) in [
+            ("Служебное", "Служебное"),
+            ("Пользователи и рассылки", "Пользователи и рассылки"),
+            ("Счётчики пар", "Счётчики пар"),
+            ("Мониторинг", "Мониторинг"),
+        ] {
+            let update = json!({
+                "type": "message_new",
+                "object": {"message": {"peer_id": 777, "from_id": 777, "text": text}}
+            });
+            let tx = db.transaction().unwrap();
+            let actions = engine
+                .handle(&tx, &update, &context, "2026-11-09T12:00:00")
+                .unwrap()
+                .unwrap();
+            tx.commit().unwrap();
+            assert!(
+                actions[0].payload["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected),
+                "{text}"
+            );
+        }
+        let update = json!({
+            "type": "message_new",
+            "object": {"message": {"peer_id": 777, "from_id": 777, "text": "Перепарсить"}}
+        });
+        let tx = db.transaction().unwrap();
+        engine
+            .handle(&tx, &update, &context, "2026-11-09T12:00:00")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        let kind: String = db
+            .query_row("SELECT kind FROM admin_tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kind, "refresh");
     }
 }

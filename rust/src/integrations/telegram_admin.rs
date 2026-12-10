@@ -282,21 +282,34 @@ impl AdminFlow {
         context: &EngineContext<'_>,
         now: &str,
     ) -> rusqlite::Result<Vec<BotAction>> {
-        // Проверка прав на действия, требующие полного администратора
+        // Проверка прав на действия, требующие полного администратора.
+        // Набор совпадает с Python: ограниченному админу доступен перепарсинг.
         if !is_full_admin
-            && matches!(
+            && (matches!(
                 action,
-                "cleandb"
-                    | "baseline"
-                    | "refresh"
-                    | "broadcast"
+                "broadcast"
                     | "broadcast_confirm"
                     | "broadcast_send"
+                    | "broadcast_send_all"
+                    | "broadcast_send_tg"
+                    | "broadcast_send_vk"
+                    | "baseline"
+                    | "test"
+                    | "download_db"
+                    | "import_lessons"
+                    | "import_lessons_confirm"
+                    | "import_lessons_cancel"
+                    | "cleandb"
+                    | "ocr_json_import"
+                    | "ocr_summary_cancel"
+                    | "ocr_summary_confirm"
+                    | "ocr_summary_confirm_silent"
+                    | "ocr_summary_add_more"
                     | "counter_sync"
-                    | "sec:service"
-                    | "sec:schedule"
-                    | "sec:counters"
-            )
+                    | "counter_sync:today"
+                    | "counter_sync:yesterday"
+            ) || (action.starts_with("sec:")
+                && matches!(&action[4..], "schedule" | "counters" | "people" | "service")))
         {
             return Ok(vec![answer_callback(
                 callback_id,
@@ -396,27 +409,40 @@ impl AdminFlow {
             ]);
         }
 
-        if action == "baseline" {
-            let text = "<b>Сохранение эталонов</b>\n───────────────────────────\nЭталоны активных групп успешно зафиксированы.";
+        if matches!(
+            action,
+            "refresh"
+                | "baseline"
+                | "counter_sync"
+                | "counter_sync:today"
+                | "counter_sync:yesterday"
+        ) {
+            let kind = if action.starts_with("counter_sync") {
+                "counter_sync"
+            } else {
+                action
+            };
+            crate::admin_tasks::enqueue(
+                tx,
+                kind,
+                "telegram",
+                &chat_id.to_string(),
+                context.timestamp,
+            )?;
+            let (title, done) = match kind {
+                "refresh" => ("Перепарсинг поставлен в очередь", "Перепарсинг запущен"),
+                "baseline" => (
+                    "Сохранение эталонов поставлено в очередь",
+                    "Эталоны в работе",
+                ),
+                _ => ("Ручной подсчёт поставлен в очередь", "Подсчёт запущен"),
+            };
+            let text = format!(
+                "<b>{title}</b>\n───────────────────────────\nПришлю отчёт после выполнения."
+            );
             return Ok(vec![
-                edit_or_send(chat_id, message_id, text, Some(admin_back_keyboard())),
-                answer_callback(callback_id, Some("Эталоны сохранены"), false),
-            ]);
-        }
-
-        if action == "refresh" {
-            let text = "<b>Перепарсинг источников</b>\n───────────────────────────\nСнимки расписания для активных групп обновлены.";
-            return Ok(vec![
-                edit_or_send(chat_id, message_id, text, Some(admin_back_keyboard())),
-                answer_callback(callback_id, Some("Источники обновлены"), false),
-            ]);
-        }
-
-        if action == "counter_sync" {
-            let text = "<b>Синхронизация счётчиков пар</b>\n───────────────────────────\nПодсчёт проведённых пар по расписанию выполнен успешно.";
-            return Ok(vec![
-                edit_or_send(chat_id, message_id, text, Some(admin_back_keyboard())),
-                answer_callback(callback_id, Some("Счётчики синхронизированы"), false),
+                edit_or_send(chat_id, message_id, &text, Some(admin_back_keyboard())),
+                answer_callback(callback_id, Some(done), false),
             ]);
         }
 
@@ -1305,6 +1331,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(conf_row.payload_json.contains("Рассылка запущена"));
+    }
+
+    #[test]
+    fn refresh_and_baseline_are_queued_for_the_worker() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        crate::admin_tasks::ensure_schema(&db).unwrap();
+        let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
+        settings.admin_telegram_ids = vec![999];
+        let context = EngineContext {
+            settings: &settings,
+            groups: &crate::group_catalog::GroupCatalog::default(),
+            search: &crate::search::SearchCatalog::default(),
+            group_snapshots: &[],
+            now: chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            timestamp: 100.0,
+        };
+        let mut engine = TelegramEngine::default();
+        for (update_id, action) in [(801, "admin:refresh"), (802, "admin:baseline")] {
+            let update = json!({
+                "update_id": update_id,
+                "callback_query": {
+                    "id": "cb",
+                    "from": {"id": 999},
+                    "message": {"message_id": 1, "chat": {"id": 999}},
+                    "data": action
+                }
+            });
+            assert!(matches!(
+                engine.handle(&mut db, &update, &context).unwrap(),
+                HandleOutcome::Handled
+            ));
+        }
+        let kinds: Vec<String> = db
+            .prepare("SELECT kind FROM admin_tasks ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(kinds, vec!["refresh", "baseline"]);
+        let queued = crate::outbox::get(&db, "telegram-update:801:0")
+            .unwrap()
+            .unwrap();
+        assert!(queued.payload_json.contains("поставлен в очередь"));
     }
 
     #[test]
