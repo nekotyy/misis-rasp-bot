@@ -483,6 +483,26 @@ pub async fn poll_once(
                         crate::outbox::enqueue_in_transaction(&tx, &[delivery], context.timestamp)
                             .map_err(VkPollError::Database)?;
                     }
+                    if let Some(admin_id) = settings.admin_vk_id {
+                        let id = format!("vk-handler-error:vk:{key}:{admin_id}");
+                        let payload = serde_json::json!({
+                            "peer_id": admin_id,
+                            "message": format!("Ошибка обработки события VK\n\n{message}"),
+                            "random_id": context.timestamp as i64,
+                        });
+                        let metadata = serde_json::json!({"campaign_type": "admin_notify"});
+                        let delivery = crate::outbox::Delivery {
+                            id: &id,
+                            platform: "vk",
+                            peer: &admin_id.to_string(),
+                            method: "messages.send",
+                            payload: &payload,
+                            metadata: &metadata,
+                            ttl: 86400.0,
+                        };
+                        crate::outbox::enqueue_in_transaction(&tx, &[delivery], context.timestamp)
+                            .map_err(VkPollError::Database)?;
+                    }
                     fresh.push(update.clone());
                     processed += 1;
                     continue;
