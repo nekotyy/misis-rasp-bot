@@ -1,4 +1,4 @@
-//! Приём VK long poll в рабочем процессе: сеть без блокировки SQLite,
+﻿//! Приём VK long poll в рабочем процессе: сеть без блокировки SQLite,
 //! обработка события в транзакции и сдвиг позиции только после записи ответов.
 
 use chrono::Utc;
@@ -425,29 +425,69 @@ pub async fn poll_once(
                 processed += 1;
                 continue;
             }
-            let actions = runtime
-                .engine
-                .handle_with_prepared(
-                    &tx,
-                    update,
-                    &context,
-                    &now_text,
-                    update
-                        .pointer("/object/message/peer_id")
-                        .and_then(Value::as_i64)
-                        .map(|peer_id| {
-                            if peer_id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
-                                peer_id
-                            } else {
-                                update
-                                    .pointer("/object/message/from_id")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(peer_id)
-                            }
-                        })
-                        .and_then(|actor| prepared.get(&actor)),
-                )
-                .map_err(VkPollError::Handler)?;
+            let handled = runtime.engine.handle_with_prepared(
+                &tx,
+                update,
+                &context,
+                &now_text,
+                update
+                    .pointer("/object/message/peer_id")
+                    .and_then(Value::as_i64)
+                    .map(|peer_id| {
+                        if peer_id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
+                            peer_id
+                        } else {
+                            update
+                                .pointer("/object/message/from_id")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(peer_id)
+                        }
+                    })
+                    .and_then(|actor| prepared.get(&actor)),
+            );
+            let actions = match handled {
+                Ok(actions) => actions,
+                Err(error) => {
+                    if error.downcast_ref::<rusqlite::Error>().is_some() {
+                        // Сбой хранилища нельзя подтверждать: повторяем событие.
+                        return Err(VkPollError::Handler(error));
+                    }
+                    let message = error.to_string();
+                    eprintln!("VK: ошибка обработки события: {message}");
+                    let created = Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+                    tx.execute(
+                        "INSERT INTO system_errors(component,error_type,message,details,created_at) VALUES ('vk','handler',?,'',?)",
+                        rusqlite::params![message, created],
+                    )
+                    .map_err(VkPollError::Database)?;
+                    for admin_id in &settings.admin_telegram_ids {
+                        let id = format!("vk-handler-error:{key}:{admin_id}");
+                        let payload = serde_json::json!({
+                            "chat_id": admin_id,
+                            "text": format!(
+                                "<b>Ошибка обработки события VK</b>\n\n<code>{}</code>",
+                                crate::format::escape_html(&message)
+                            ),
+                            "parse_mode": "HTML"
+                        });
+                        let metadata = serde_json::json!({"campaign_type": "admin_notify"});
+                        let delivery = crate::outbox::Delivery {
+                            id: &id,
+                            platform: "telegram",
+                            peer: &admin_id.to_string(),
+                            method: "sendMessage",
+                            payload: &payload,
+                            metadata: &metadata,
+                            ttl: 86400.0,
+                        };
+                        crate::outbox::enqueue_in_transaction(&tx, &[delivery], context.timestamp)
+                            .map_err(VkPollError::Database)?;
+                    }
+                    fresh.push(update.clone());
+                    processed += 1;
+                    continue;
+                }
+            };
             if let Some(actions) = actions {
                 enqueue_actions(&tx, &key, &actions, context.timestamp)
                     .map_err(VkPollError::Database)?;
