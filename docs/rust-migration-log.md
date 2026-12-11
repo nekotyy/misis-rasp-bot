@@ -440,7 +440,7 @@
 - **Что:** маршруты `/telemetry/session`, `/telemetry/ping`, `/telemetry/event` больше не возвращают заглушки: сессия создаётся или обновляется в `miniapp_telemetry_sessions`, открытие пишется событием `open`, пинг двигает длительность и страницу, произвольные события сохраняются в `miniapp_telemetry_events`. Без этого админская статистика Mini App не видела активности.
 - **Как:** запросы повторяют поля `TelemetrySessionRequest/PingRequest/EventRequest` и SQL Python: upsert по id сессии, `MAX(duration_seconds, ...)`, `COALESCE` для группы и страницы.
 - **Зачем:** Rust API принимал телеметрию фронтенда, но терял её.
-- **Проверки:** `cargo fmt --check`, Clippy с `-D warnings`, `cargo test --all-targets` — 252 теста. Добавлен тест upsert сессии, пинга, страницы и событий.
+- **Проверки:** `cargo fmt --check`, Clippy с `-D warnings`, `cargo test --all-targets` — 252 теста. Добавлен тест upsert сессии, пинга, страницы и событий. Smoke в контейнере: `/health` 200, `/login` 503, `/avatar` 404, session и ping вернули `{"ok":true}`.
 - **Осталось:** OCR через Gemini, прогресс массовой рассылки, маршруты nginx, замеры под нагрузкой, проверка миграции на копии реальной базы.
 
 ## 11 декабря 2026 — статус VK как в Python
