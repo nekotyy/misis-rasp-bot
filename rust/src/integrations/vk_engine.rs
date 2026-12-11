@@ -482,6 +482,13 @@ impl VkEngine {
         }
 
         if normalized == "счётчики пар" && is_admin {
+            if !context.settings.lesson_counters_enabled {
+                return Ok(Some(vec![vk_send_message(
+                    peer_id,
+                    "Счётчики пар выключены в настройках.",
+                    Some(vk_admin_main_keyboard()),
+                )]));
+            }
             let text = "<b>Счётчики пар</b>\n\nРучной подсчёт и правка счётчиков по группам.";
             let kb = vk_admin_counters_keyboard();
             return Ok(Some(vec![vk_send_message(peer_id, text, Some(kb))]));

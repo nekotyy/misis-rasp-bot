@@ -507,6 +507,13 @@ impl AdminFlow {
         }
 
         if action == "counter_sync" {
+            if !context.settings.lesson_counters_enabled {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Счётчики пар выключены в настройках."),
+                    true,
+                )]);
+            }
             let text = "<b>Ручной подсчёт пар</b>\n\nСчитает пары выбранного дня по расписанию для всех групп — так же, как автоподсчёт в 23:20. Уже учтённые группы пропускаются, ничего не задвоится.";
             return Ok(vec![
                 edit_or_send(chat_id, message_id, text, Some(counter_sync_keyboard())),
@@ -518,6 +525,13 @@ impl AdminFlow {
             action,
             "refresh" | "baseline" | "counter_sync:today" | "counter_sync:yesterday"
         ) {
+            if action.starts_with("counter_sync") && !context.settings.lesson_counters_enabled {
+                return Ok(vec![answer_callback(
+                    callback_id,
+                    Some("Счётчики пар выключены в настройках."),
+                    true,
+                )]);
+            }
             crate::admin_tasks::enqueue(
                 tx,
                 action,
