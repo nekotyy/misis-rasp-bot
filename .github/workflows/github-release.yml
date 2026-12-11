@@ -1,9 +1,7 @@
 name: GitHub Release
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,7 +12,7 @@ concurrency:
 
 jobs:
   release:
-    name: Create GitHub release from project version
+    name: Create GitHub release from Cargo version
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -24,26 +22,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Read project version
         id: version
         run: |
-          python - <<'PY'
-          import os
-          import tomllib
-          from pathlib import Path
-
-          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-          version = data["project"]["version"]
-          output_path = Path(os.environ["GITHUB_OUTPUT"])
-          with output_path.open("a", encoding="utf-8") as handle:
-            print(f"version={version}", file=handle)
-            print(f"tag=v{version}", file=handle)
-          PY
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
 
       - name: Check whether release tag already exists
         id: tag_check
@@ -59,9 +43,16 @@ jobs:
       - name: Generate release notes
         if: steps.tag_check.outputs.exists == 'false'
         run: |
-          python scripts/generate_release_notes.py \
-            --version "${{ steps.version.outputs.version }}" \
-            --output RELEASE_NOTES.md
+          previous=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          {
+            echo "## Изменения"
+            echo
+            if [ -n "$previous" ]; then
+              git log --pretty=format:'- %s (%h)' "$previous"..HEAD
+            else
+              git log --pretty=format:'- %s (%h)' -n 100
+            fi
+          } > RELEASE_NOTES.md
 
       - name: Create Git tag
         if: steps.tag_check.outputs.exists == 'false'

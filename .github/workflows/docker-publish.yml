@@ -2,10 +2,6 @@ name: Docker Publish
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-      - development
 
 permissions:
   contents: read

@@ -1,1 +1,0 @@
-"""MISIS schedule bot package."""

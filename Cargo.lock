@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "misis-rasp-core"
-version = "0.1.0"
+version = "1.9.1"
 dependencies = [
  "axum",
  "base64 0.22.1",

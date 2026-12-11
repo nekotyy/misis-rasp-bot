@@ -10,81 +10,14 @@ services:
     container_name: misis-rasp-bot
     restart: unless-stopped
     logging: *default-logging
-    stop_grace_period: 45s
-    env_file:
-      - .env
-    environment:
-      TZ: ${APP_TIMEZONE:-Europe/Moscow}
-      DATABASE_PATH: /app/runtime/bot.db
-      ATTACHMENTS_PATH: /app/runtime/attachments
-      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
-      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-misis_notifications}
-      RABBITMQ_PREFETCH_COUNT: ${RABBITMQ_PREFETCH_COUNT:-20}
-      LESSON_COUNTERS_PATH: /app/runtime/lesson_counters.json
-      GEMINI_COOKIE_PATH: /app/runtime/gemini_cookies
-      GEMINI_ENV_PATH: /app/config/.env
-    volumes:
-      - ./runtime:/app/runtime
-      - ./.env:/app/config/.env
-
-  bot-rust:
-    # Запускать только вместо Python-бота: оба опрашивают один токен, и
-    # Telegram вернёт 409. Профиль rust не останавливает сервис bot сам.
-    build:
-      context: ./rust
-      dockerfile: Dockerfile
-    container_name: misis-rasp-bot-rust
-    restart: unless-stopped
-    logging: *default-logging
     stop_grace_period: 30s
-    profiles:
-      - rust
     env_file:
       - .env
     environment:
       TZ: ${APP_TIMEZONE:-Europe/Moscow}
       DATABASE_PATH: /app/runtime/bot.db
+      LESSON_COUNTERS_PATH: /app/runtime/lesson_counters.json
       PORT: 8000
-    ports:
-      - "${MINIAPP_API_BIND_IP:-127.0.0.1}:${MINIAPP_API_PORT:-8000}:8000"
-    volumes:
-      - ./runtime:/app/runtime
-
-  web:
-    build: .
-    container_name: misis-web-configurator
-    restart: unless-stopped
-    logging: *default-logging
-    stop_grace_period: 45s
-    env_file:
-      - .env
-    environment:
-      TZ: ${APP_TIMEZONE:-Europe/Moscow}
-      DATABASE_PATH: /app/runtime/bot.db
-      LESSON_COUNTERS_PATH: /app/runtime/lesson_counters.json
-      WEB_USERS_JSON_IMPORT_PATH: /app/runtime/web_users.json
-      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
-    command: ["uvicorn", "web_configurator.app:app", "--host", "0.0.0.0", "--port", "8080"]
-    ports:
-      - "${WEB_BIND_IP:-127.0.0.1}:${WEB_PORT:-8080}:8080"
-    volumes:
-      - ./runtime:/app/runtime
-
-  miniapp-api:
-    build: .
-    container_name: misis-miniapp-api
-    restart: unless-stopped
-    logging: *default-logging
-    stop_grace_period: 45s
-    env_file:
-      - .env
-    environment:
-      TZ: ${APP_TIMEZONE:-Europe/Moscow}
-      DATABASE_PATH: /app/runtime/bot.db
-      LESSON_COUNTERS_PATH: /app/runtime/lesson_counters.json
-      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672/}
-      MINIAPP_DEV_MODE: ${MINIAPP_DEV_MODE:-0}
-    command: ["uvicorn", "miniapp_api.app:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "${MINIAPP_API_BIND_IP:-127.0.0.1}:${MINIAPP_API_PORT:-8000}:8000"
     volumes:
@@ -108,19 +41,18 @@ services:
     profiles:
       - nginx
     depends_on:
-      - web
-      - miniapp-api
+      - bot
       - miniapp-frontend
     environment:
       NGINX_SERVER_NAME: ${NGINX_SERVER_NAME:-dashboard.example.com}
       NGINX_HTTP_PORT: ${NGINX_HTTP_PORT:-80}
       NGINX_HTTPS_PORT: ${NGINX_HTTPS_PORT:-2443}
-      WEB_UPSTREAM: ${WEB_UPSTREAM:-web:8080}
+      WEB_UPSTREAM: ${WEB_UPSTREAM:-bot:8000}
       NGINX_SSL_CERT_PATH: ${NGINX_SSL_CERT_PATH:-/etc/letsencrypt/live/dashboard.example.com/fullchain.pem}
       NGINX_SSL_KEY_PATH: ${NGINX_SSL_KEY_PATH:-/etc/letsencrypt/live/dashboard.example.com/privkey.pem}
       MINIAPP_SERVER_NAME: ${MINIAPP_SERVER_NAME:-miniapp.opk.nekoty.ru}
       MINIAPP_HTTPS_PORT: ${MINIAPP_HTTPS_PORT:-443}
-      MINIAPP_API_UPSTREAM: ${MINIAPP_API_UPSTREAM:-miniapp-api:8000}
+      MINIAPP_API_UPSTREAM: ${MINIAPP_API_UPSTREAM:-bot:8000}
       MINIAPP_FRONTEND_UPSTREAM: ${MINIAPP_FRONTEND_UPSTREAM:-miniapp-frontend:80}
       MINIAPP_SSL_CERT_PATH: ${MINIAPP_SSL_CERT_PATH:-/etc/letsencrypt/live/miniapp.opk.nekoty.ru/fullchain.pem}
       MINIAPP_SSL_KEY_PATH: ${MINIAPP_SSL_KEY_PATH:-/etc/letsencrypt/live/miniapp.opk.nekoty.ru/privkey.pem}
@@ -131,23 +63,3 @@ services:
     volumes:
       - ./deploy/nginx:/etc/nginx/templates:ro
       - ./deploy/certs:/etc/letsencrypt:ro
-
-  rabbitmq:
-    image: rabbitmq:3.13-management
-    container_name: misis-rabbitmq
-    restart: unless-stopped
-    logging: *default-logging
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 20s
-    ports:
-      - "${RABBITMQ_BIND_IP:-127.0.0.1}:5672:5672"
-      - "${RABBITMQ_BIND_IP:-127.0.0.1}:15672:15672"
-    volumes:
-      - rabbitmq-data:/var/lib/rabbitmq
-
-volumes:
-  rabbitmq-data:

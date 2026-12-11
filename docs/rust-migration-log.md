@@ -510,3 +510,10 @@
 - **Зачем:** второй порт был мёртвым, а одновременный запуск двух приёмников даёт конфликт Telegram 409 и конкуренцию за одну базу.
 - **Проверки:** `docker compose --env-file .env.example --profile rust config --quiet` успешно. Образ не собирался; проверка сборки остаётся отдельной задачей.
 - **Осталось:** проверить сборку образа, nginx-маршруты к Rust вместо web/miniapp-api и сценарий переключения с откатом.
+
+## 12 декабря 2026 — завершил перенос Rust в корень репозитория
+
+- **Что:** Rust Cargo-файлы, `src/`, `tests/` и `schema.sql` перенесены в корень. Активные Python-реализация, Alembic, Python-тесты и Python CI удалены; эталонный Python сохранён в archive-ветках. Compose и документация переведены на корневой Rust-сервис.
+- **CI и публикация:** production deploy workflow удалён до отдельной задачи. Автоматическая публикация Docker-образа и GitHub Release отключена; оба workflow доступны только вручную. Версия Cargo выровнена с последним существующим тегом `v1.9.1`, чтобы не создать устаревший релиз `v0.1.0`.
+- **Проверки:** `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets` и `docker compose --env-file .env.example config --quiet`.
+- **Ограничения:** production-переключение, сборка/публикация Docker-образа и нагрузочные испытания не выполнялись. Windows GNU-сборка не может запустить `dlltool`; Rust-проверки выполнены в WSL.
