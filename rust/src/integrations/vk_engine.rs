@@ -601,8 +601,9 @@ impl VkEngine {
                     )]));
                 }
                 let telegram_text = crate::format::escape_html(&draft.text);
+                let event_id = format!("vk-broadcast-{}", context.timestamp as u64);
                 let broadcast = crate::notification::Broadcast {
-                    event_id: &format!("vk-broadcast-{}", context.timestamp as u64),
+                    event_id: &event_id,
                     plain: &draft.text,
                     telegram: Some(&telegram_text),
                     vk: Some(&draft.text),
@@ -618,12 +619,21 @@ impl VkEngine {
                     &broadcast,
                     context.timestamp,
                 )?;
-                let text = format!(
-                    "Рассылка запущена.\n\nПоставлено в очередь сообщений: {count}.\nПлатформа: {}.\nАудитория: {}.",
-                    draft.target_platform, draft.target_audience
-                );
-                let kb = vk_admin_people_keyboard();
-                return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
+                crate::broadcast_progress::start(
+                    tx,
+                    &event_id,
+                    "vk",
+                    &peer_id.to_string(),
+                    None,
+                    &draft.target_platform,
+                    &draft.target_audience,
+                    &draft.text,
+                    count,
+                    chrono::Local::now(),
+                )?;
+                // Прогресс покажет отдельный цикл: он отправит сообщение и
+                // запомнит его id для редактирования.
+                return Ok(Some(Vec::new()));
             }
         }
 
@@ -3305,6 +3315,7 @@ mod tests {
     fn vk_admin_broadcast_flow_enqueues_recipients() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::initialize(&mut db).unwrap();
+        crate::broadcast_progress::ensure_schema(&db).unwrap();
         db.execute(
             "INSERT INTO users(platform,user_id,subscription_type,subscription_key,subscription_title,group_name,schedule_id,homework_notifications_enabled,delivery_disabled_auto,created_at,last_seen_at) VALUES
              ('vk',555,'group','group:1','ИСП-25-1','ИСП-25-1',1,1,0,'2026-11-01T00:00:00','2026-11-01T00:00:00')",
@@ -3341,12 +3352,26 @@ mod tests {
         assert!(say("Разослать").contains("Массовая рассылка"));
         assert!(say("Внимание: изменения в расписании").contains("Предпросмотр рассылки"));
         assert!(say("Платформа: В ВК").contains("ВКонтакте"));
-        let done = say("Подтвердить рассылку");
+        let confirm = json!({
+            "type": "message_new",
+            "object": {"message": {"peer_id": 777, "from_id": 777, "text": "Подтвердить рассылку"}}
+        });
+        let tx = db.transaction().unwrap();
+        let actions = engine
+            .handle(&tx, &confirm, &context, "2026-11-09T12:00:00")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(actions.is_empty(), "прогресс покажет отдельный цикл");
         // В базе уже есть сам администратор (он писал боту) и тестовый подписчик.
-        assert!(
-            done.contains("Поставлено в очередь сообщений: 2"),
-            "получено: {done}"
-        );
+        let progress: (i64, i64, String) = db
+            .query_row(
+                "SELECT total, done, target_platform FROM broadcast_progress",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(progress, (2, 0, "vk".into()));
         let count: i64 = db
             .query_row(
                 "SELECT count(*) FROM delivery_outbox WHERE platform='vk'",

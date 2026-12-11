@@ -66,7 +66,7 @@ pub struct PreparedMessage {
     pub payload: Value,
     pub metadata: Value,
 }
-fn vk_random_id(prefix: &str, part: &str) -> i64 {
+pub(crate) fn vk_random_id(prefix: &str, part: &str) -> i64 {
     let digest = Sha256::digest(format!("{prefix}:{part}").as_bytes());
     let n = u32::from_be_bytes(digest[..4].try_into().unwrap()) & 0x7fff_ffff;
     i64::from(n.max(1))
@@ -748,10 +748,15 @@ pub fn enqueue_broadcast_in_transaction(
             &message_id,
             user.custom_sticker_file_id.as_deref(),
         );
+        let ids: Vec<String> = messages
+            .iter()
+            .map(|m| format!("bcast:{}:{}", broadcast.event_id, m.id))
+            .collect();
         let items = messages
             .iter()
-            .map(|m| crate::outbox::Delivery {
-                id: &m.id,
+            .zip(&ids)
+            .map(|(m, id)| crate::outbox::Delivery {
+                id,
                 platform: &m.platform,
                 peer: &m.peer,
                 method: &m.method,

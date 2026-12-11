@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+﻿use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -39,6 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     database::initialize(&mut conn)?;
     telegram_engine::ensure_schema(&conn)?;
     misis_rasp_core::admin_tasks::ensure_schema(&conn)?;
+    misis_rasp_core::broadcast_progress::ensure_schema(&conn)?;
 
     // Архивный backfill выполняется один раз при старте отдельным подключением,
     // чтобы не соревноваться за mutex веб-сервера и ботов.
@@ -752,7 +753,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 7. Мониторинг служб: раз в пять минут проверяет сайт, базу и живость
+    // 7. Живой прогресс массовой рассылки: редактирует сообщение админа,
+    // пока воркер отправляет очередь.
+    {
+        let progress_transport = transport.clone();
+        let progress_db = db_mutex.clone();
+        let progress_shutdown = shutdown_rx.clone();
+        let progress_settings = settings_arc.clone();
+        tokio::spawn(async move {
+            misis_rasp_core::broadcast_progress::run_monitor(
+                progress_settings,
+                progress_transport,
+                progress_db,
+                progress_shutdown,
+            )
+            .await;
+        });
+    }
+
+    // 8. Мониторинг служб: раз в пять минут проверяет сайт, базу и живость
     // приёмников, при смене состояния один раз пишет администраторам.
     {
         let monitor_settings = settings_arc.clone();
@@ -762,7 +781,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 8. Автоматическая выгрузка базы администратору раз в два дня.
+    // 9. Автоматическая выгрузка базы администратору раз в два дня.
     if let Some(admin_id) = settings_arc.admin_telegram_ids.first().copied() {
         let backup_db = db_mutex.clone();
         let mut backup_shutdown = shutdown_rx.clone();
@@ -799,7 +818,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 9. Веб-сервер axum (порт 8000 или из PORT)
+    // 10. Веб-сервер axum (порт 8000 или из PORT)
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8000".into())
         .parse::<u16>()

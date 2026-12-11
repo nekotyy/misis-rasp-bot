@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+﻿use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 use crate::database::list_all_users;
@@ -898,9 +898,10 @@ impl AdminFlow {
                 )]);
             }
 
+            let event_id = format!("broadcast-{}", context.timestamp as u64);
             let telegram_text = crate::format::escape_html(&draft.text);
             let broadcast = Broadcast {
-                event_id: &format!("broadcast-{}", context.timestamp as u64),
+                event_id: &event_id,
                 plain: &draft.text,
                 telegram: Some(&telegram_text),
                 vk: Some(&draft.text),
@@ -914,16 +915,38 @@ impl AdminFlow {
 
             let count = enqueue_broadcast_in_transaction(tx, &broadcast, context.timestamp)?;
             self.awaiting_broadcast.remove(&user.user_id);
-            let success_text = format!(
-                "<b>Рассылка запущена!</b>\n\nПоставлено в очередь сообщений: <b>{count}</b>.\nПлатформа: <b>{}</b>\nАудитория: <b>{}</b>",
-                draft.target_platform, draft.target_audience
-            );
+            crate::broadcast_progress::start(
+                tx,
+                &event_id,
+                "telegram",
+                &chat_id.to_string(),
+                message_id,
+                &draft.target_platform,
+                &draft.target_audience,
+                &draft.text,
+                count,
+                chrono::Local::now(),
+            )?;
+            let job = crate::broadcast_progress::ProgressJob {
+                event_id: event_id.clone(),
+                platform: "telegram".into(),
+                chat_id: chat_id.to_string(),
+                message_id,
+                target_platform: draft.target_platform.clone(),
+                audience: draft.target_audience.clone(),
+                text: draft.text.clone(),
+                total: count as i64,
+                started_at: chrono::Local::now().format("%d.%m.%Y %H:%M:%S").to_string(),
+                finished_at: None,
+                last_processed: 0,
+            };
+            let report = crate::broadcast_progress::format_progress(&job, 0, true);
             return Ok(vec![
                 edit_or_send(
                     chat_id,
                     message_id,
-                    &success_text,
-                    Some(admin_back_keyboard()),
+                    &report,
+                    Some(json!({"inline_keyboard": []})),
                 ),
                 answer_callback(callback_id, Some("Рассылка запущена"), false),
             ]);
@@ -2693,6 +2716,7 @@ mod tests {
     fn admin_broadcast_flow() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::initialize(&mut db).unwrap();
+        crate::broadcast_progress::ensure_schema(&db).unwrap();
 
         let mut settings = crate::config::Settings::from_map(&Default::default()).unwrap();
         settings.admin_telegram_ids = vec![999];
@@ -2762,10 +2786,18 @@ mod tests {
             engine.handle(&mut db, &send_bc, &context).unwrap(),
             HandleOutcome::Handled
         ));
-        let conf_row = crate::outbox::get(&db, "telegram-update:612:0")
+        let edit_row = crate::outbox::get(&db, "telegram-update:612:0")
             .unwrap()
             .unwrap();
-        assert!(conf_row.payload_json.contains("Рассылка запущена"));
+        assert!(edit_row.payload_json.contains("Рассылка выполняется"));
+        let ack_row = crate::outbox::get(&db, "telegram-update:612:1")
+            .unwrap()
+            .unwrap();
+        assert!(ack_row.payload_json.contains("Рассылка запущена"));
+        let total: i64 = db
+            .query_row("SELECT total FROM broadcast_progress", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 1);
     }
 
     #[test]
