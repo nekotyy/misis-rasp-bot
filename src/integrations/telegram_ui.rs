@@ -103,8 +103,13 @@ pub fn schedule_screen(
     university_source: bool,
 ) -> Screen {
     let Some(snapshot) = snapshot else {
+        let text = if !has_schedule_subscription(user) {
+            GROUP_PROMPT
+        } else {
+            "Расписание выбранной группы временно недоступно. Попробуй позже или проверь название группы через поиск."
+        };
         return Screen {
-            text: "Не удалось получить расписание для твоей группы.".into(),
+            text: text.into(),
             keyboard: crate::notification::telegram_keyboard(),
         };
     };
@@ -145,6 +150,112 @@ pub fn schedule_screen(
             crate::notification::telegram_keyboard()
         },
     }
+}
+
+pub fn has_schedule_subscription(user: Option<&UserRecord>) -> bool {
+    user.is_some_and(|user| {
+        user.subscription_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty())
+            && user
+                .subscription_title
+                .as_deref()
+                .is_some_and(|title| !title.is_empty())
+    })
+}
+
+pub fn route_group(
+    update: &Value,
+    snapshot: Option<&crate::ScheduleSnapshot>,
+    today: chrono::NaiveDate,
+    user: &UserRecord,
+) -> Vec<BotAction> {
+    let chat = user.user_id;
+    let linked = has_schedule_subscription(Some(user));
+    let unlinked = "У чата ещё нет подписки на расписание. Администратор может привязать учебную группу командой <code>/group_set ИСП-25-1</code>.";
+    let home = || {
+        let label = if linked {
+            "Расписание"
+        } else {
+            "Найти расписание"
+        };
+        let data = if linked {
+            "start:rasp"
+        } else {
+            "schedule:find"
+        };
+        message(
+            chat,
+            if linked {
+                "Расписание чата"
+            } else {
+                unlinked
+            },
+            Some(
+                json!({"inline_keyboard":[[{"text":label,"callback_data":data}],[{"text":"Подписка чата","callback_data":"menu:settings"}]]}),
+            ),
+        )
+    };
+    let schedule_menu = || {
+        if !linked {
+            return home();
+        }
+        message(
+            chat,
+            "Выбери нужный вариант расписания.",
+            Some(crate::notification::telegram_keyboard()),
+        )
+    };
+    if let Some(text) = update.pointer("/message/text").and_then(Value::as_str) {
+        let command = text
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.split('@').next());
+        return match command {
+            Some("/start") => vec![home()],
+            Some("/rasp") => vec![schedule_menu()],
+            Some("/settings" | "/help") => vec![message(
+                chat,
+                &crate::telegram_group::status(Some(user)),
+                None,
+            )],
+            _ => vec![],
+        };
+    }
+    let Some(id) = update.pointer("/callback_query/id").and_then(Value::as_str) else {
+        return vec![];
+    };
+    let mut actions = match update
+        .pointer("/callback_query/data")
+        .and_then(Value::as_str)
+    {
+        Some("menu:start") => vec![home()],
+        Some("start:rasp") => vec![schedule_menu()],
+        Some("menu:settings") => vec![message(
+            chat,
+            &crate::telegram_group::status(Some(user)),
+            None,
+        )],
+        Some("schedule:today" | "schedule:tomorrow" | "schedule:day_after") if !linked => {
+            vec![home()]
+        }
+        Some("schedule:today" | "schedule:tomorrow" | "schedule:day_after" | "schedule:bells") => {
+            let university = subgroups::is_university_group(Some(user))
+                || user
+                    .subscription_url
+                    .as_deref()
+                    .and_then(crate::sources::university_kind)
+                    .is_some();
+            return route_update(update, Some(user), snapshot, today, university)
+                .unwrap_or_default();
+        }
+        _ => vec![],
+    };
+    actions.push(BotAction {
+        method: "answerCallbackQuery".into(),
+        payload: json!({"callback_query_id": id}),
+    });
+    actions
 }
 
 #[derive(Debug, PartialEq)]
@@ -1073,16 +1184,13 @@ pub fn register_group_chat(
     update: &Value,
     now: &str,
 ) -> rusqlite::Result<()> {
-    let Some(chat) = update.pointer("/message/chat") else {
+    let Some(chat) = update
+        .pointer("/message/chat")
+        .or_else(|| update.pointer("/callback_query/message/chat"))
+    else {
         return Ok(());
     };
-    if !matches!(
-        chat.get("type").and_then(Value::as_str),
-        Some("group" | "supergroup")
-    ) {
-        return Ok(());
-    }
-    let Some(id) = chat.get("id").and_then(Value::as_i64) else {
+    let Some(id) = crate::telegram_group::chat_id(update) else {
         return Ok(());
     };
     let title = chat
@@ -1177,9 +1285,10 @@ mod schedule_tests {
                 .len(),
             8
         );
-        assert!(schedule_screen("today", None, None, today, false)
-            .text
-            .contains("Не удалось"));
+        assert_eq!(
+            schedule_screen("today", None, None, today, false).text,
+            GROUP_PROMPT
+        );
     }
 }
 

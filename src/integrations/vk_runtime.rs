@@ -16,7 +16,10 @@ use crate::{
     search::{load_targets, SearchCatalog},
     telegram_engine::EngineContext,
     telegram_ui::BotAction,
-    vk_engine::{VkEngine, VkPrepared},
+    vk_engine::{
+        is_vk_group_setup_reply, vk_group_setup_input, vk_message, vk_normalized_text,
+        vk_payload_command, VkEngine, VkPrepared,
+    },
     vk_poll::{Deduplicator, PollResult, VkLongPoll},
 };
 
@@ -30,9 +33,10 @@ enum SchedulePrep {
 }
 
 fn schedule_prep(update: &Value) -> Option<(i64, SchedulePrep)> {
-    let message = update
-        .get("object")
-        .and_then(|object| object.get("message").or(Some(object)))?;
+    if update.get("type").and_then(Value::as_str) != Some("message_new") {
+        return None;
+    }
+    let message = vk_message(update)?;
     let peer_id = message.get("peer_id").and_then(Value::as_i64)?;
     let from_id = message.get("from_id").and_then(Value::as_i64)?;
     let actor = if peer_id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
@@ -40,27 +44,15 @@ fn schedule_prep(update: &Value) -> Option<(i64, SchedulePrep)> {
     } else {
         from_id
     };
-    let text = message
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    let payload = message.get("payload").and_then(Value::as_str);
-    let cmd = payload
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| {
-            value
-                .get("cmd")
-                .and_then(Value::as_str)
-                .map(str::to_lowercase)
-        });
+    let text = vk_normalized_text(message);
+    let cmd = vk_payload_command(message);
     let effective = cmd.as_deref().unwrap_or(text.as_str());
     let snapshot = matches!(
         effective,
         "schedule:today"
             | "schedule:tomorrow"
             | "schedule:after"
+            | "schedule:day_after"
             | "расписание на сегодня"
             | "расписание сегодня"
             | "сегодня"
@@ -80,7 +72,7 @@ fn schedule_prep(update: &Value) -> Option<(i64, SchedulePrep)> {
     ] {
         if let Some(rest) = text.strip_prefix(prefix) {
             if variant == 0 {
-                return None;
+                return Some((actor, SchedulePrep::Snapshot));
             }
             let date = chrono::NaiveDate::parse_from_str(rest.trim(), "%d.%m.%Y").ok()?;
             return Some((actor, SchedulePrep::Variant { date, variant }));
@@ -276,13 +268,18 @@ fn enqueue_actions(
 /// сдвигается только после коммита: при сбое события придут повторно.
 /// Проверяет право на настройку беседы: нужен администратор или владелец.
 /// Ошибка API считается отказом, чтобы чужой участник не перенастроил беседу.
-async fn denied_group_setup(api: &ApiTransport, updates: &[Value]) -> Vec<bool> {
+async fn denied_group_setup(
+    api: &ApiTransport,
+    updates: &[Value],
+    awaiting: &HashMap<i64, i64>,
+) -> Vec<bool> {
     let mut denied = vec![false; updates.len()];
+    let mut awaiting = awaiting.clone();
     for (index, update) in updates.iter().enumerate() {
-        let Some(message) = update
-            .get("object")
-            .and_then(|object| object.get("message").or(Some(object)))
-        else {
+        if update.get("type").and_then(Value::as_str) != Some("message_new") {
+            continue;
+        }
+        let Some(message) = vk_message(update) else {
             continue;
         };
         let Some(peer_id) = message.get("peer_id").and_then(Value::as_i64) else {
@@ -291,39 +288,26 @@ async fn denied_group_setup(api: &ApiTransport, updates: &[Value]) -> Vec<bool> 
         if peer_id < crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
             continue;
         }
-        let text = message
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase();
-        let setup = matches!(
-            text.as_str(),
-            "/startgroup"
-                | "/group"
-                | "startgroup"
-                | "group"
-                | "настройка группы"
-                | "настройки группы"
-                | "настроить группу"
-                | "группа"
-        ) || text.starts_with("/startgroup")
-            || text.starts_with("/group ")
-            || text.starts_with("startgroup ")
-            || text.starts_with("group ")
-            || text.starts_with("настройка группы")
-            || text.starts_with("настройки группы")
-            || text.starts_with("настроить группу")
-            || text.starts_with("группа ")
-            || text.starts_with("группа:")
-            || text.starts_with("группа -")
-            || text.starts_with("группа-");
-        if !setup {
-            continue;
-        }
-        let Some(from_id) = message.get("from_id").and_then(Value::as_i64) else {
-            denied[index] = true;
+        let Some(from_id) = message
+            .get("from_id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id > 0)
+        else {
             continue;
         };
+        let text = vk_normalized_text(message);
+        let setup = vk_group_setup_input(&text);
+        let control = matches!(
+            text.as_str(),
+            "/group_clear"
+                | "отписаться от группы"
+                | "включить уведомления"
+                | "отключить уведомления"
+        );
+        let reply = awaiting.get(&peer_id) == Some(&from_id) && is_vk_group_setup_reply(&text);
+        if setup.is_none() && !control && !reply {
+            continue;
+        }
         let allowed = api
             .send(
                 "vk",
@@ -341,8 +325,100 @@ async fn denied_group_setup(api: &ApiTransport, updates: &[Value]) -> Vec<bool> 
                 })
             });
         denied[index] = !allowed;
+        if allowed && setup == Some("") {
+            awaiting.insert(peer_id, from_id);
+        } else if allowed && matches!(text.as_str(), "/group_clear" | "отписаться от группы")
+        {
+            awaiting.remove(&peer_id);
+        }
     }
     denied
+}
+
+async fn prepare_chat_searches(
+    updates: &[Value],
+    context: &EngineContext<'_>,
+    parser: Option<&ScheduleParser>,
+) -> HashMap<usize, Vec<BotAction>> {
+    let mut actions = HashMap::new();
+    for (index, update) in updates.iter().enumerate() {
+        if update.get("type").and_then(Value::as_str) != Some("message_new") {
+            continue;
+        }
+        let Some(message) = vk_message(update) else {
+            continue;
+        };
+        let Some(peer) = message
+            .get("peer_id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD)
+        else {
+            continue;
+        };
+        if !message
+            .get("from_id")
+            .and_then(Value::as_i64)
+            .is_some_and(|id| id > 0)
+        {
+            continue;
+        }
+        let text = vk_normalized_text(message);
+        let query = match text.split_once(char::is_whitespace) {
+            Some(("/find", query)) => query.trim(),
+            _ if text == "/find" => "",
+            _ => continue,
+        };
+        let text = if query.is_empty() {
+            "Укажи название после команды, например /find ИСП-25-1.".into()
+        } else {
+            let targets = context.search.find_all_with_snapshots(
+                query,
+                context.groups,
+                context.group_snapshots,
+            );
+            match targets.as_slice() {
+                [] => crate::telegram_ui::SEARCH_NOT_FOUND.into(),
+                [target] => {
+                    if let (Some(parser), Ok(conn)) = (
+                        parser,
+                        database::connect_existing(&context.settings.database_path),
+                    ) {
+                        match crate::search_preview::resolve(&conn, parser, target, context.now)
+                            .await
+                        {
+                            Ok(snapshot) => crate::format::format_search_snapshot(
+                                &target.title,
+                                &snapshot,
+                                context.now.date(),
+                                false,
+                            ),
+                            Err(_) => "Расписание временно недоступно. Попробуй позже.".into(),
+                        }
+                    } else {
+                        "Расписание временно недоступно. Попробуй позже.".into()
+                    }
+                }
+                _ => format!(
+                    "Найдено несколько вариантов. Уточни запрос:\n{}",
+                    targets
+                        .iter()
+                        .take(6)
+                        .map(|target| target.title.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            }
+        };
+        actions.insert(
+            index,
+            vec![crate::vk_engine::vk_send_message(
+                peer,
+                &text,
+                Some(crate::vk_engine::vk_schedule_keyboard()),
+            )],
+        );
+    }
+    actions
 }
 
 pub async fn poll_once(
@@ -385,17 +461,18 @@ pub async fn poll_once(
         let now_naive = now.with_timezone(&timezone).naive_local();
         let now_text = now_naive.format("%Y-%m-%dT%H:%M:%S").to_string();
         let prepared = prepare_schedules(db, settings, parser, &updates, now_naive).await;
-        let denied = denied_group_setup(api, &updates).await;
-        let mut db = db.lock().await;
-        let groups = GroupCatalog::new(load_groups(&db).map_err(VkPollError::Database)?);
-        let teachers = load_targets(&db, "teacher").map_err(VkPollError::Database)?;
-        let audiences = load_targets(&db, "audience").map_err(VkPollError::Database)?;
+        let denied = denied_group_setup(api, &updates, &runtime.engine.awaiting_chat_group).await;
+        let conn = db.lock().await;
+        let groups = GroupCatalog::new(load_groups(&conn).map_err(VkPollError::Database)?);
+        let teachers = load_targets(&conn, "teacher").map_err(VkPollError::Database)?;
+        let audiences = load_targets(&conn, "audience").map_err(VkPollError::Database)?;
         let search = SearchCatalog::new(&teachers, &audiences);
-        let snapshots: Vec<_> = database::latest_group_snapshots(&db, "current")
+        let snapshots: Vec<_> = database::latest_group_snapshots(&conn, "current")
             .map_err(VkPollError::Handler)?
             .into_iter()
             .map(|row| row.content)
             .collect();
+        drop(conn);
         let context = EngineContext {
             settings,
             groups: &groups,
@@ -404,7 +481,9 @@ pub async fn poll_once(
             now: now_naive,
             timestamp: now.timestamp() as f64,
         };
-        let tx = db
+        let mut searches = prepare_chat_searches(&updates, &context, parser).await;
+        let mut conn = db.lock().await;
+        let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(VkPollError::Database)?;
         let mut fresh = Vec::new();
@@ -415,13 +494,10 @@ pub async fn poll_once(
             let key = crate::vk_poll::dedup_key(update)
                 .unwrap_or_else(|| format!("batch-{ts}-{processed}"));
             if denied[index] {
-                let peer_id = update
-                    .pointer("/object/message/peer_id")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
+                let peer_id = crate::vk_poll::peer_id(update).unwrap_or_default();
                 let action = crate::vk_engine::vk_send_message(
                     peer_id,
-                    "Настройка беседы доступна только администраторам беседы или пользователю, добавившему бота.",
+                    "Настройка доступна администраторам беседы. Боту нужен доступ к списку участников, чтобы проверить права.",
                     None,
                 );
                 enqueue_actions(&tx, &key, &[action], context.timestamp)
@@ -430,26 +506,28 @@ pub async fn poll_once(
                 processed += 1;
                 continue;
             }
-            let handled = runtime.engine.handle_with_prepared(
-                &tx,
-                update,
-                &context,
-                &now_text,
-                update
-                    .pointer("/object/message/peer_id")
-                    .and_then(Value::as_i64)
-                    .map(|peer_id| {
-                        if peer_id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
-                            peer_id
-                        } else {
-                            update
-                                .pointer("/object/message/from_id")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(peer_id)
-                        }
-                    })
-                    .and_then(|actor| prepared.get(&actor)),
-            );
+            let handled = if let Some(actions) = searches.remove(&index) {
+                Ok(Some(actions))
+            } else {
+                runtime.engine.handle_with_prepared(
+                    &tx,
+                    update,
+                    &context,
+                    &now_text,
+                    crate::vk_poll::peer_id(update)
+                        .map(|peer_id| {
+                            if peer_id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD {
+                                peer_id
+                            } else {
+                                vk_message(update)
+                                    .and_then(|message| message.get("from_id"))
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(peer_id)
+                            }
+                        })
+                        .and_then(|actor| prepared.get(&actor)),
+                )
+            };
             let actions = match handled {
                 Ok(actions) => actions,
                 Err(error) => {
@@ -663,9 +741,13 @@ mod tests {
             "type": "message_new",
             "object": {"message": {"peer_id": 2_100_000_001_i64, "from_id": 7, "text": "/startgroup"}}
         });
-        let first = denied_group_setup(&api, std::slice::from_ref(&update)).await;
+        let first = denied_group_setup(&api, std::slice::from_ref(&update), &HashMap::new()).await;
         assert_eq!(first, vec![false]);
-        let second = denied_group_setup(&api, std::slice::from_ref(&update)).await;
+        let update = json!({
+            "type": "message_new",
+            "object": {"peer_id": 2_100_000_001_i64, "from_id": 7, "text": " [club123|@bot] /group_set ИСП-25-1 "}
+        });
+        let second = denied_group_setup(&api, &[update], &HashMap::new()).await;
         assert_eq!(second, vec![true]);
         server.join().unwrap();
     }

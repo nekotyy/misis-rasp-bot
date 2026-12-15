@@ -80,6 +80,19 @@ pub fn set_notifications_enabled(
     tx.commit()?;
     Ok(())
 }
+
+pub fn restore_auto_disabled_chat(
+    db: &Connection,
+    platform: &str,
+    chat_id: i64,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE users SET delivery_disabled_auto=0,homework_notifications_enabled=1
+         WHERE platform=? AND user_id=? AND delivery_disabled_auto=1",
+        params![platform, chat_id],
+    )?;
+    Ok(())
+}
 pub fn set_notifications_enabled_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     platform: &str,
@@ -87,7 +100,7 @@ pub fn set_notifications_enabled_in_transaction(
     enabled: bool,
     now: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    tx.execute("UPDATE users SET homework_notifications_enabled=?,delivery_disabled_auto=CASE WHEN ?=1 THEN 0 ELSE delivery_disabled_auto END WHERE platform=? AND user_id=?",params![enabled,enabled,platform,user_id])?;
+    tx.execute("UPDATE users SET homework_notifications_enabled=?,delivery_disabled_auto=0 WHERE platform=? AND user_id=?",params![enabled,platform,user_id])?;
     let account: Option<String> = tx
         .query_row(
             "SELECT account_id FROM account_identities WHERE platform=? AND user_id=?",

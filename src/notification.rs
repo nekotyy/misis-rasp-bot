@@ -580,12 +580,22 @@ pub async fn process_one(
         response = transport.send(&row.platform, &row.method, &fallback).await;
     }
     let completed = now + started.elapsed().as_secs_f64();
+    let peer = row.peer_key.parse::<i64>().ok();
+    let sends_to_chat = peer.is_some_and(|peer| {
+        (row.platform == "telegram" && peer < 0 && row.method == "sendMessage")
+            || (row.platform == "vk"
+                && peer >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD
+                && row.method == "messages.send")
+    });
     match response {
         Ok(value) => {
             if !crate::outbox::finish(db, id, &token, completed, &value, None, None)? {
                 return Ok(ProcessOutcome::NotClaimed);
             }
             audit_delivery(db, &row, &payload, &campaign, "sent", None);
+            if let Some(chat) = peer.filter(|_| sends_to_chat && campaign == "interactive") {
+                crate::database::restore_auto_disabled_chat(db, &row.platform, chat)?;
+            }
             Ok(ProcessOutcome::Sent)
         }
         Err(error) => {
@@ -621,8 +631,13 @@ pub async fn process_one(
                 Some(&error_json.to_string()),
             );
             if permanent && campaign != "admin_notify" {
-                if let Ok(peer) = row.peer_key.parse::<i64>() {
-                    let _=db.execute("UPDATE users SET delivery_disabled_auto=1,homework_notifications_enabled=0 WHERE platform=? AND user_id=?",rusqlite::params![row.platform,peer]);
+                if let Some(peer) = peer.filter(|peer| {
+                    sends_to_chat
+                        || (row.platform == "telegram" && *peer > 0)
+                        || (row.platform == "vk"
+                            && *peer < crate::vk_engine::VK_CHAT_PEER_THRESHOLD)
+                }) {
+                    let _=db.execute("UPDATE users SET delivery_disabled_auto=1,homework_notifications_enabled=0 WHERE platform=? AND user_id=? AND homework_notifications_enabled=1",rusqlite::params![row.platform,peer]);
                 }
             }
             Ok(if retry.is_some() {

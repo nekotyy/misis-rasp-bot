@@ -34,7 +34,13 @@ fn ack(id: &str) -> BotAction {
         payload: json!({"callback_query_id":id}),
     }
 }
+const GROUP_SEARCH_PROMPT: &str =
+    "Ответь на это сообщение названием группы, фамилией преподавателя или номером аудитории.";
+
 fn prompt(chat: i64) -> BotAction {
+    if chat < 0 {
+        return message(chat, GROUP_SEARCH_PROMPT, None);
+    }
     message(chat, "<b>Поиск расписания</b>\n\nПоиск осуществляется по группам, преподавателям и аудиториям!\n\nНапиши группу, фамилию преподавателя или аудиторию.", Some(json!({"inline_keyboard":[[{"text":"Назад","callback_data":"menu:start"}]]})))
 }
 impl SearchFlow {
@@ -195,7 +201,14 @@ impl SearchFlow {
         let Some(msg) = update.get("message") else {
             return Ok(None);
         };
-        if msg.pointer("/chat/type").and_then(Value::as_str) != Some("private") {
+        if msg.pointer("/chat/type").and_then(Value::as_str) != Some("private")
+            && !(crate::telegram_group::chat_id(update).is_some()
+                && msg.pointer("/reply_to_message/from/is_bot") == Some(&Value::Bool(true))
+                && msg
+                    .pointer("/reply_to_message/text")
+                    .and_then(Value::as_str)
+                    == Some(GROUP_SEARCH_PROMPT))
+        {
             return Ok(None);
         }
         let (Some(chat), Some(user), Some(input)) = (

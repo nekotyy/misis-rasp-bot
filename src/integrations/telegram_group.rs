@@ -1,11 +1,29 @@
 use crate::telegram_ui::BotAction;
 use rusqlite::Transaction;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 #[derive(Clone, Default)]
 pub struct GroupFlow {
-    waiting: HashSet<i64>,
+    waiting: HashMap<i64, i64>,
+}
+const SETUP_PROMPT: &str =
+    "Ответь на это сообщение названием учебной группы или фамилией преподавателя.";
+
+pub fn chat_id(update: &Value) -> Option<i64> {
+    let chat = update
+        .pointer("/message/chat")
+        .or_else(|| update.pointer("/callback_query/message/chat"))?;
+    let id = chat.get("id")?.as_i64()?;
+    (id < 0 && chat.get("type").and_then(Value::as_str) != Some("channel")).then_some(id)
+}
+
+fn is_setup_reply(update: &Value) -> bool {
+    update.pointer("/message/reply_to_message/from/is_bot") == Some(&Value::Bool(true))
+        && update
+            .pointer("/message/reply_to_message/text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains(SETUP_PROMPT))
 }
 fn parse_message(update: &Value) -> Option<(i64, i64, &str, bool)> {
     let msg = update.get("message")?;
@@ -30,7 +48,12 @@ fn setup_alias(text: &str) -> bool {
     use unicode_casefold::UnicodeCaseFold;
     if matches!(
         command(text),
-        "/group_setup" | "/group_set" | "/group_clear" | "/group_status"
+        "/group_setup"
+            | "/group_set"
+            | "/group_clear"
+            | "/group_status"
+            | "/group_on"
+            | "/group_off"
     ) {
         return false;
     }
@@ -84,7 +107,7 @@ pub fn private_setup_actions(update: &Value, username: &str) -> Option<Vec<BotAc
     } else {
         "bot"
     };
-    let text = "<b>Настройка бота в групповом чате Telegram</b>\n\nЧтобы получать расписание и уведомления об изменениях в вашем чате:\n1. Нажмите кнопку ниже и добавьте бота в ваш групповой чат.\n2. Назначьте бота администратором чата (с правом отправки сообщений).\n3. В чате отправьте команду <code>/startgroup</code> (или <code>/group</code>).\n4. Напишите название вашей учебной группы (например: <code>ИСП-25-1</code>).";
+    let text = "<b>Настройка бота в групповом чате Telegram</b>\n\nДобавь бота в чат и разреши ему отправлять сообщения. Администратор чата может привязать расписание командой <code>/group_set ИСП-25-1</code>. Если бот не реагирует, укажи его имя через @ после команды. Для настройки с подсказкой используй <code>/startgroup</code> и ответь на сообщение бота.";
     let mut reply = action(chat, text);
     reply.payload["reply_markup"] = json!({"inline_keyboard":[[{"text":"Добавить бота в группу","url":format!("https://t.me/{username}?startgroup=true")}]]});
     Some(vec![reply])
@@ -98,15 +121,18 @@ fn action(chat: i64, text: &str) -> BotAction {
 pub fn membership_actions(update: &Value) -> Option<Vec<BotAction>> {
     let event = update.get("my_chat_member")?;
     let chat = event.pointer("/chat/id")?.as_i64()?;
+    if chat >= 0 || event.pointer("/chat/type").and_then(Value::as_str) == Some("channel") {
+        return Some(vec![]);
+    }
     let old = event.pointer("/old_chat_member/status")?.as_str()?;
     let new = event.pointer("/new_chat_member/status")?.as_str()?;
     if matches!(new, "member" | "administrator") && !matches!(old, "member" | "administrator") {
-        Some(vec![action(chat,"<b>Инструкция по настройке бота в групповом чате</b>\n\nБот успешно добавлен в ваш чат.\n\nПошаговая настройка:\n1. Назначьте бота администратором чата (с правом отправки сообщений).\n2. Отправьте в этот чат команду <code>/startgroup</code> (или <code>/group</code>).\n3. Напишите название вашей учебной группы (например: <code>ИСП-25-1</code>).\n\nПосле выполнения настройки бот привяжет расписание и будет автоматически отправлять ежедневные обновления и изменения пар.")])
+        Some(vec![action(chat,"<b>Бот добавлен в чат</b>\n\nЧтобы получать расписание и уведомления об изменениях, отправь <code>/group_set ИСП-25-1</code> с названием своей учебной группы. Для настройки с подсказкой используй <code>/startgroup</code> и ответь на сообщение бота. Для просмотра расписания используй /rasp.")])
     } else {
         Some(vec![])
     }
 }
-fn status(user: Option<&crate::UserRecord>) -> String {
+pub fn status(user: Option<&crate::UserRecord>) -> String {
     let caption = user.and_then(|u| {
         crate::subscription::subscription_caption(
             u.subscription_type.as_deref(),
@@ -131,25 +157,44 @@ fn status(user: Option<&crate::UserRecord>) -> String {
     } else {
         lines.push("Подписка: <b>не выбрана</b>".into());
     }
+    if let Some(user) = user.filter(|user| user.subscription_key.is_some()) {
+        let label = if user.delivery_disabled_auto {
+            "доставка отключена после ошибки. Чтобы восстановить, повтори /group_set"
+        } else if user.homework_notifications_enabled {
+            "включены"
+        } else {
+            "выключены"
+        };
+        lines.push(format!("Уведомления: {label}"));
+    }
     lines.extend([
         "".into(),
         "Команды:".into(),
         "/group_setup - интерактивная настройка".into(),
         "/group_set ИСП-25-1 - быстрая настройка".into(),
+        "/group_on и /group_off - включить или выключить уведомления".into(),
         "/group_clear - очистить подписку".into(),
     ]);
     lines.join("\n")
 }
 impl GroupFlow {
     pub fn interested(&self, update: &Value) -> bool {
-        let Some((chat, _, text, is_group)) = parse_message(update) else {
+        let Some((chat, actor, text, is_group)) = parse_message(update) else {
             return false;
         };
         matches!(
             command(text),
-            "/group_setup" | "/group_set" | "/group_clear" | "/group_status"
+            "/group_setup"
+                | "/group_set"
+                | "/group_clear"
+                | "/group_status"
+                | "/group_on"
+                | "/group_off"
         ) || setup_alias(text)
-            || (is_group && self.waiting.contains(&chat) && !text.starts_with('/'))
+            || (is_group
+                && self.waiting.get(&chat) == Some(&actor)
+                && is_setup_reply(update)
+                && !text.starts_with('/'))
     }
     pub fn requires_authorization(&self, update: &Value) -> Option<(i64, i64)> {
         let (chat, actor, text, group) = parse_message(update)?;
@@ -157,9 +202,13 @@ impl GroupFlow {
             return None;
         }
         let cmd = command(text);
-        if matches!(cmd, "/group_setup" | "/group_set" | "/group_clear")
-            || setup_alias(text)
-            || (self.waiting.contains(&chat) && !text.starts_with('/'))
+        if matches!(
+            cmd,
+            "/group_setup" | "/group_set" | "/group_clear" | "/group_on" | "/group_off"
+        ) || setup_alias(text)
+            || (self.waiting.get(&chat) == Some(&actor)
+                && is_setup_reply(update)
+                && !text.starts_with('/'))
         {
             Some((chat, actor))
         } else {
@@ -174,16 +223,26 @@ impl GroupFlow {
         context: &crate::telegram_engine::EngineContext<'_>,
         now: &str,
     ) -> Result<Option<Vec<BotAction>>, Box<dyn std::error::Error>> {
-        let Some((chat, _, text, is_group)) = parse_message(update) else {
+        let Some((chat, actor, text, is_group)) = parse_message(update) else {
             return Ok(None);
         };
         let cmd = command(text);
         let alias = setup_alias(text);
         let known = matches!(
             cmd,
-            "/group_setup" | "/group_set" | "/group_clear" | "/group_status"
+            "/group_setup"
+                | "/group_set"
+                | "/group_clear"
+                | "/group_status"
+                | "/group_on"
+                | "/group_off"
         ) || alias;
-        if !known && !(is_group && self.waiting.contains(&chat) && !text.starts_with('/')) {
+        if !known
+            && !(is_group
+                && self.waiting.get(&chat) == Some(&actor)
+                && is_setup_reply(update)
+                && !text.starts_with('/'))
+        {
             return Ok(None);
         }
         if !is_group && alias {
@@ -195,7 +254,6 @@ impl GroupFlow {
         if cmd != "/group_status" && allowed.is_none() {
             return Ok(None);
         }
-        crate::telegram_ui::register_group_chat(tx, update, now)?;
         if cmd == "/group_status" {
             return Ok(Some(vec![action(
                 chat,
@@ -219,13 +277,23 @@ impl GroupFlow {
             crate::database::clear_user_subscription_in_transaction(tx, "telegram", chat)?;
             return Ok(Some(vec![action(chat,"Подписка группы очищена. Уведомления об изменениях расписания в этот чат больше не отправляются.")]));
         }
-        if cmd == "/group_setup" {
-            self.waiting.insert(chat);
-            return Ok(Some(vec![action(chat,"<b>Настройка уведомлений группы</b>\n\nОтправь название группы (например, <b>ИСП-25-1</b>) или фамилию преподавателя.\n\nЛибо используй команду: <b>/group_set ИСП-25-1</b>")]));
+        if matches!(cmd, "/group_on" | "/group_off") {
+            let enabled = cmd == "/group_on";
+            crate::database::set_notifications_enabled_in_transaction(
+                tx, "telegram", chat, enabled, now,
+            )?;
+            return Ok(Some(vec![action(
+                chat,
+                if enabled {
+                    "Уведомления включены."
+                } else {
+                    "Уведомления выключены."
+                },
+            )]));
         }
-        if alias {
-            self.waiting.insert(chat);
-            return Ok(Some(vec![action(chat,"<b>Быстрая настройка группового чата</b>\n\nПришлите название вашей учебной группы одним сообщением (например: <code>ИСП-25-1</code> или <code>МТО-25</code>):")]));
+        if cmd == "/group_setup" || alias {
+            self.waiting.insert(chat, actor);
+            return Ok(Some(vec![action(chat,&format!("<b>Настройка уведомлений группы</b>\n\n{SETUP_PROMPT}\n\nНапример, ИСП-25-1. Можно сразу использовать /group_set ИСП-25-1."))]));
         }
         let input = if cmd == "/group_set" {
             text.split_once(char::is_whitespace)
@@ -246,13 +314,13 @@ impl GroupFlow {
             context.search,
             context.group_snapshots,
         ) else {
-            self.waiting.insert(chat);
             return Ok(Some(vec![action(
                 chat,
-                crate::telegram_ui::SEARCH_NOT_FOUND,
+                &format!("{}\n\nПроверь название и повтори /group_set или ответь на сообщение с запросом группы.", crate::telegram_ui::SEARCH_NOT_FOUND),
             )]));
         };
         crate::database::set_subscription_in_transaction(tx, "telegram", chat, &subscription, now)?;
+        crate::database::restore_auto_disabled_chat(tx, "telegram", chat)?;
         self.waiting.remove(&chat);
         let user = crate::database::get_user(tx, "telegram", chat)?;
         Ok(Some(vec![action(
@@ -310,7 +378,7 @@ mod tests {
             membership_actions(&event("left", "member")).unwrap()[0].payload["text"]
                 .as_str()
                 .unwrap()
-                .contains("Инструкция")
+                .contains("Бот добавлен")
         );
         assert!(membership_actions(&event("member", "administrator"))
             .unwrap()
@@ -345,6 +413,7 @@ mod tests {
         let update = |text: &str| json!({"message":{"chat":{"id":-100,"type":"supergroup","title":"Учебная"},"from":{"id":42},"text":text}});
         let mut flow = GroupFlow::default();
         let tx = db.transaction().unwrap();
+        crate::telegram_ui::register_group_chat(&tx, &update("/group_setup"), "now").unwrap();
         let denied = flow
             .handle(&tx, &update("/group_setup"), Some(false), &context, "now")
             .unwrap()
@@ -356,11 +425,14 @@ mod tests {
         assert!(flow.requires_authorization(&update("ИСП-25")).is_none());
         flow.handle(&tx, &update("/group_setup"), Some(true), &context, "now")
             .unwrap();
-        assert_eq!(
-            flow.requires_authorization(&update("ИСП-25")),
-            Some((-100, 42))
-        );
-        flow.handle(&tx, &update("ИСП-25"), Some(true), &context, "now")
+        assert!(flow.requires_authorization(&update("ИСП-25")).is_none());
+        let mut reply = update("ИСП-25");
+        reply["message"]["reply_to_message"] = json!({"from":{"is_bot":true},"text":SETUP_PROMPT});
+        assert_eq!(flow.requires_authorization(&reply), Some((-100, 42)));
+        let mut other_member = reply.clone();
+        other_member["message"]["from"]["id"] = json!(43);
+        assert!(flow.requires_authorization(&other_member).is_none());
+        flow.handle(&tx, &reply, Some(true), &context, "now")
             .unwrap();
         assert_eq!(
             crate::database::get_user(&tx, "telegram", -100)

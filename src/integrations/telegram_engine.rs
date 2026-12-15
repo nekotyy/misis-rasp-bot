@@ -12,6 +12,7 @@ pub enum HandleOutcome {
 }
 #[derive(Default)]
 pub struct TelegramEngine {
+    bot_username: Option<String>,
     selection: SelectionFlow,
     search: crate::telegram_search::SearchFlow,
     group: crate::telegram_group::GroupFlow,
@@ -32,6 +33,9 @@ pub struct EngineContext<'a> {
     pub timestamp: f64,
 }
 fn reset_user_id(update: &Value) -> Option<i64> {
+    if crate::telegram_group::chat_id(update).is_some() {
+        return None;
+    }
     if update
         .pointer("/callback_query/data")
         .and_then(Value::as_str)
@@ -91,6 +95,14 @@ impl TelegramEngine {
             return Ok(HandleOutcome::Handled);
         }
         if let Some(actions) = crate::telegram_group::membership_actions(update) {
+            if !actions.is_empty() {
+                if let Some(chat) = update
+                    .pointer("/my_chat_member/chat/id")
+                    .and_then(Value::as_i64)
+                {
+                    crate::database::restore_auto_disabled_chat(&tx, "telegram", chat)?;
+                }
+            }
             enqueue_actions_in_transaction(&tx, update_id, &actions, context.timestamp)?;
             tx.execute(
                 "INSERT INTO telegram_processed_updates(update_id,processed_at) VALUES (?,?)",
@@ -100,34 +112,45 @@ impl TelegramEngine {
             return Ok(HandleOutcome::Handled);
         }
         let reset_user = reset_user_id(update);
+        let group_chat = crate::telegram_group::chat_id(update);
         let mut selection = self.selection.clone();
         let mut search = reset_user
             .filter(|id| self.search.has_user(*id))
             .map(|_| self.search.clone());
         let mut group = self.group.interested(update).then(|| self.group.clone());
-        let mut personalization = (self.personalization.interested(update)
-            || reset_user.is_some_and(|id| self.personalization.has_user(id)))
+        let mut personalization = (group_chat.is_none()
+            && (self.personalization.interested(update)
+                || reset_user.is_some_and(|id| self.personalization.has_user(id))))
         .then(|| self.personalization.clone());
-        let mut audience = (self.audience.interested(update)
-            || reset_user.is_some_and(|id| self.audience.has_user(id)))
+        let mut audience = (group_chat.is_none()
+            && (self.audience.interested(update)
+                || reset_user.is_some_and(|id| self.audience.has_user(id))))
         .then(|| self.audience.clone());
-        let mut report = (self.report.interested(update)
-            || reset_user.is_some_and(|id| self.report.has_user(id)))
+        let mut report = (group_chat.is_none()
+            && (self.report.interested(update)
+                || reset_user.is_some_and(|id| self.report.has_user(id))))
         .then(|| self.report.clone());
-        let mut donate = (self.donate.interested(update)
-            || reset_user.is_some_and(|id| self.donate.has_user(id)))
+        let mut donate = (group_chat.is_none()
+            && (self.donate.interested(update)
+                || reset_user.is_some_and(|id| self.donate.has_user(id))))
         .then(|| self.donate.clone());
-        let mut admin = (self.admin.interested(update)
-            || reset_user.is_some_and(|id| self.admin.has_user(id)))
+        let mut admin = (group_chat.is_none()
+            && (self.admin.interested(update)
+                || reset_user.is_some_and(|id| self.admin.has_user(id))))
         .then(|| self.admin.clone());
         let now = context.now.format("%Y-%m-%dT%H:%M:%S").to_string();
-        let actor = crate::telegram_ui::register_actor(
-            &tx,
-            update,
-            &context.settings.admin_telegram_ids,
-            &context.settings.limited_admin_telegram_ids,
-            &now,
-        )?;
+        let actor = if let Some(chat) = group_chat {
+            crate::telegram_ui::register_group_chat(&tx, update, &now)?;
+            crate::database::get_user(&tx, "telegram", chat)?
+        } else {
+            crate::telegram_ui::register_actor(
+                &tx,
+                update,
+                &context.settings.admin_telegram_ids,
+                &context.settings.limited_admin_telegram_ids,
+                &now,
+            )?
+        };
         let Some(user) = actor else {
             return Ok(HandleOutcome::Unsupported);
         };
@@ -169,20 +192,6 @@ impl TelegramEngine {
                 admin.reset_user(id);
             }
         }
-        let group_start = update
-            .pointer("/message/chat/type")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| matches!(kind, "group" | "supergroup"))
-            && update
-                .pointer("/message/text")
-                .and_then(Value::as_str)
-                .and_then(|text| text.split_whitespace().next())
-                .and_then(|command| command.split('@').next())
-                == Some("/start");
-        if group_start {
-            crate::telegram_ui::register_group_chat(&tx, update, &now)?;
-        }
-
         let snapshot = if let Some(resolved) = resolved {
             resolved.cloned()
         } else if let (Some(key), Some(title)) = (
@@ -242,6 +251,8 @@ impl TelegramEngine {
             None => None,
         } {
             actions
+        } else if group_chat.is_some() {
+            crate::telegram_ui::route_group(update, snapshot.as_ref(), context.now.date(), &user)
         } else if let Some(actions) =
             crate::telegram_subgroup::handle(&tx, update, &user, snapshot.as_ref(), &now)?
         {
@@ -265,17 +276,6 @@ impl TelegramEngine {
                 callback["data"].as_str().unwrap(),
                 &now,
             )?
-        } else if update.get("message").is_some_and(|message| {
-            matches!(
-                message.pointer("/chat/type").and_then(Value::as_str),
-                Some("group" | "supergroup")
-            ) && message
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.starts_with('/'))
-        }) {
-            crate::telegram_ui::register_group_chat(&tx, update, &now)?;
-            vec![]
         } else if let Some(message) = update.get("message").filter(|_| {
             user.subscription_key.as_ref().is_none_or(|s| s.is_empty())
                 || user
@@ -624,10 +624,39 @@ pub async fn process_poll_updates(
                     || context.settings.limited_admin_telegram_ids.contains(&id)
             })
             .unwrap_or(false);
+        let group_chat = crate::telegram_group::chat_id(&update);
+        if let Some(recipient) = update
+            .pointer("/message/text")
+            .and_then(Value::as_str)
+            .and_then(|text| text.split_whitespace().next())
+            .filter(|command| command.starts_with('/') && group_chat.is_some())
+            .and_then(|command| command.split_once('@').map(|(_, recipient)| recipient))
+        {
+            if engine.bot_username.is_none() {
+                let bot = api
+                    .send("telegram", "getMe", &serde_json::json!({}))
+                    .await
+                    .map_err(PollError::Transport)?;
+                engine.bot_username = bot
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            if !engine
+                .bot_username
+                .as_deref()
+                .is_some_and(|username| username.eq_ignore_ascii_case(recipient))
+            {
+                if poll.acknowledge(&update) {
+                    processed += 1;
+                }
+                continue;
+            }
+        }
         if let (Some(admin_id), Some(update_id)) =
             (from_id, update.get("update_id").and_then(Value::as_i64))
         {
-            if is_admin {
+            if is_admin && group_chat.is_none() {
                 if let Some(target) = update
                     .pointer("/callback_query/data")
                     .and_then(Value::as_str)
@@ -716,7 +745,12 @@ pub async fn process_poll_updates(
             }
         }
 
-        match load_import_document(&mut update, engine, api).await {
+        let imported = if group_chat.is_none() {
+            load_import_document(&mut update, engine, api).await
+        } else {
+            Ok(None)
+        };
+        match imported {
             Ok(None) => {}
             Ok(Some(_)) => {}
             Err(error) => {
@@ -778,10 +812,7 @@ pub async fn process_poll_updates(
             || generic_private_text
             || (matches!(command, Some("/start" | "/cancel"))
                 && update.pointer("/message/chat/type").and_then(Value::as_str) == Some("private"));
-        let actor_id = update
-            .pointer("/callback_query/from/id")
-            .or_else(|| update.pointer("/message/from/id"))
-            .and_then(Value::as_i64);
+        let actor_id = group_chat.or(from_id);
         let is_week = data.is_some_and(|s| s.starts_with("schedule:week:"));
         let already_processed = match update.get("update_id").and_then(Value::as_i64) {
             Some(id) => db
@@ -837,12 +868,14 @@ pub async fn process_poll_updates(
             .filter(|_| {
                 !already_processed
                     && !private_group_setup
-                    && update.pointer("/message/reply_to_message").is_none()
+                    && (group_chat.is_some()
+                        || update.pointer("/message/reply_to_message").is_none())
                     && reset_user_id(&update).is_none()
-                    && !engine.audience.takes_precedence(&update)
-                    && !engine.report.takes_precedence(&update)
-                    && !engine.donate.takes_precedence(&update)
-                    && !engine.admin.interested(&update)
+                    && (group_chat.is_some()
+                        || (!engine.audience.takes_precedence(&update)
+                            && !engine.report.takes_precedence(&update)
+                            && !engine.donate.takes_precedence(&update)
+                            && !engine.admin.interested(&update)))
                     && engine.search.interested(&update)
             })
             .map(|_| engine.search.clone());
@@ -1017,6 +1050,9 @@ fn record_recent(
     user_id: i64,
     message: &Value,
 ) {
+    if is_service_message(message) {
+        return;
+    }
     let text = message
         .get("text")
         .or_else(|| message.get("caption"))
@@ -1047,7 +1083,9 @@ fn owner_forward_actions(
     let Some(message) = update.get("message") else {
         return Vec::new();
     };
-    if message.pointer("/chat/type").and_then(Value::as_str) != Some("private") {
+    if message.pointer("/chat/type").and_then(Value::as_str) != Some("private")
+        || is_service_message(message)
+    {
         return Vec::new();
     }
     let Some(from_id) = message.pointer("/from/id").and_then(Value::as_i64) else {
@@ -1125,6 +1163,15 @@ fn owner_forward_actions(
         payload: serde_json::json!({"chat_id": admin_id, "text": text, "parse_mode": "HTML", "reply_markup": keyboard}),
     });
     actions
+}
+
+fn is_service_message(message: &Value) -> bool {
+    ["text", "caption"].into_iter().any(|field| {
+        message
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.trim_start().starts_with('/'))
+    })
 }
 
 #[cfg(test)]
