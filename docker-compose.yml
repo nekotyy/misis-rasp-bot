@@ -19,47 +19,6 @@ services:
       LESSON_COUNTERS_PATH: /app/runtime/lesson_counters.json
       PORT: 8000
     ports:
-      - "${MINIAPP_API_BIND_IP:-127.0.0.1}:${MINIAPP_API_PORT:-8000}:8000"
+      - "127.0.0.1:${BOT_HTTP_PORT:-8000}:8000"
     volumes:
       - ./runtime:/app/runtime
-
-  miniapp-frontend:
-    build:
-      context: ./miniapp_frontend
-      dockerfile: Dockerfile
-    container_name: misis-miniapp-frontend
-    restart: unless-stopped
-    logging: *default-logging
-    ports:
-      - "${MINIAPP_FRONTEND_BIND_IP:-127.0.0.1}:${MINIAPP_FRONTEND_PORT:-3000}:80"
-
-  nginx:
-    image: nginx:1.27-alpine
-    container_name: misis-nginx
-    restart: unless-stopped
-    logging: *default-logging
-    profiles:
-      - nginx
-    depends_on:
-      - bot
-      - miniapp-frontend
-    environment:
-      NGINX_SERVER_NAME: ${NGINX_SERVER_NAME:-dashboard.example.com}
-      NGINX_HTTP_PORT: ${NGINX_HTTP_PORT:-80}
-      NGINX_HTTPS_PORT: ${NGINX_HTTPS_PORT:-2443}
-      WEB_UPSTREAM: ${WEB_UPSTREAM:-bot:8000}
-      NGINX_SSL_CERT_PATH: ${NGINX_SSL_CERT_PATH:-/etc/letsencrypt/live/dashboard.example.com/fullchain.pem}
-      NGINX_SSL_KEY_PATH: ${NGINX_SSL_KEY_PATH:-/etc/letsencrypt/live/dashboard.example.com/privkey.pem}
-      MINIAPP_SERVER_NAME: ${MINIAPP_SERVER_NAME:-miniapp.opk.nekoty.ru}
-      MINIAPP_HTTPS_PORT: ${MINIAPP_HTTPS_PORT:-443}
-      MINIAPP_API_UPSTREAM: ${MINIAPP_API_UPSTREAM:-bot:8000}
-      MINIAPP_FRONTEND_UPSTREAM: ${MINIAPP_FRONTEND_UPSTREAM:-miniapp-frontend:80}
-      MINIAPP_SSL_CERT_PATH: ${MINIAPP_SSL_CERT_PATH:-/etc/letsencrypt/live/miniapp.opk.nekoty.ru/fullchain.pem}
-      MINIAPP_SSL_KEY_PATH: ${MINIAPP_SSL_KEY_PATH:-/etc/letsencrypt/live/miniapp.opk.nekoty.ru/privkey.pem}
-    ports:
-      - "${NGINX_HTTP_PORT:-80}:80"
-      - "${MINIAPP_HTTPS_PORT:-443}:443"
-      - "${NGINX_HTTPS_PORT:-2443}:2443"
-    volumes:
-      - ./deploy/nginx:/etc/nginx/templates:ro
-      - ./deploy/certs:/etc/letsencrypt:ro

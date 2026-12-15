@@ -1045,12 +1045,11 @@ impl VkEngine {
         }
 
         if matches!(cmd, "/app" | "приложение" | "мини-апп") {
-            let app_url = if context.settings.miniapp_url.is_empty() {
-                "https://misis.online"
+            let text = if context.settings.miniapp_url.is_empty() {
+                "Мини-приложение недоступно. Расписание можно посмотреть в меню бота.".into()
             } else {
-                &context.settings.miniapp_url
+                format!("<b>Mini App расписания</b>\n\nОткрыть веб-приложение расписания можно по ссылке:\n{}", context.settings.miniapp_url)
             };
-            let text = format!("<b>Mini App расписания</b>\n\nОткрыть веб-приложение расписания можно по ссылке:\n{app_url}");
             let kb = vk_main_keyboard(Some(&user));
             return Ok(Some(vec![vk_send_message(peer_id, &text, Some(kb))]));
         }

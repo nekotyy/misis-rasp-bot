@@ -19,16 +19,10 @@ cargo build
 cargo run
 ```
 
-Или в контейнерах:
+Или в контейнере:
 
 ```bash
 docker compose up -d --build
-```
-
-Для nginx:
-
-```bash
-docker compose --profile nginx up -d
 ```
 
 ## Проверки

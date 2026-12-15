@@ -266,8 +266,7 @@ impl DonateFlow {
                         true,
                     )
                 };
-                let screen =
-                    crate::telegram_ui::settings_screen(Some(user), &context.settings.miniapp_url);
+                let screen = crate::telegram_ui::settings_screen(Some(user));
                 let ack = BotAction {
                     method: "answerCallbackQuery".into(),
                     payload: json!({"callback_query_id": callback_id}),

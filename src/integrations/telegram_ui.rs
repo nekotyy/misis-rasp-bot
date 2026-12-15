@@ -247,6 +247,13 @@ pub fn route_update_with_config(
         let text = msg.get("text")?.as_str()?;
         let command = text.split_whitespace().next()?.split('@').next()?;
         if command == "/app" {
+            if miniapp_url.is_empty() {
+                return Some(vec![message(
+                    chat_id,
+                    "Мини-приложение недоступно. Расписание можно посмотреть в меню бота.",
+                    None,
+                )]);
+            }
             return Some(vec![message(
                 chat_id,
                 "<b>Расписание пар ОПК</b>\n\nИнтерактивное приложение с расписанием пар и историей изменений доступно прямо внутри Telegram.",
@@ -271,7 +278,7 @@ pub fn route_update_with_config(
             if msg.pointer("/chat/type").and_then(Value::as_str) != Some("private") {
                 return Some(vec![]);
             }
-            let screen = settings_screen(user, miniapp_url);
+            let screen = settings_screen(user);
             return Some(vec![message(chat_id, &screen.text, Some(screen.keyboard))]);
         }
         if command == "/rasp" {
@@ -386,7 +393,7 @@ pub fn route_update_with_config(
             today,
             university_source,
         ),
-        "menu:settings" => settings_screen(user, miniapp_url),
+        "menu:settings" => settings_screen(user),
         "menu:start" => Screen {
             text: welcome_text(
                 user,
@@ -504,7 +511,7 @@ pub fn register_actor(
     crate::database::get_user(db, "telegram", user_id)
 }
 
-pub fn settings_screen(user: Option<&UserRecord>, miniapp_url: &str) -> Screen {
+pub fn settings_screen(user: Option<&UserRecord>) -> Screen {
     let enabled = user.is_none_or(|u| u.homework_notifications_enabled);
     let mut lines = vec!["<b>Дополнительно</b>".to_string(), String::new()];
     let caption = user.and_then(|u| {
@@ -558,7 +565,6 @@ pub fn settings_screen(user: Option<&UserRecord>, miniapp_url: &str) -> Screen {
     if user.is_some_and(|u| u.subscription_key.as_ref().is_some_and(|s| !s.is_empty())) {
         rows.push(json!([{"text":"Отписаться","callback_data":"settings:clear_group"}]));
     }
-    rows.push(json!([{"text":"Открыть Mini App","web_app":{"url":miniapp_url.trim()}}]));
     rows.push(json!([{"text":"Обратная связь","callback_data":"settings:feedback"},{"text":"Поддержка","callback_data":"settings:support"},{"text":"Сообщить о баге","callback_data":"settings:bugreport"}]));
     rows.push(json!([{"text":"Персонализация","callback_data":"settings:personalization"}]));
     rows.push(json!([{"text":"Помощь","callback_data":"settings:help"}]));
@@ -664,7 +670,7 @@ pub fn route_stateful_in_transaction(
             return Ok(Some(vec![ack]));
         };
         let text = "<b>О проекте</b>\n\nБот сделан студентом ОИТ, группы ИСП-25-1, в качестве альтернативы официальному боту, который давно не работает. Я не сотрудник колледжа, а просто энтузиаст, который хочет помочь всем получать актуальную информацию о расписании и изменениях. Я не несу никакой ответственности за точность данных, так как получаю их с официального сайта, и не имею возможности оперативно исправлять ошибки в расписании. Если ты заметил неточности, пожалуйста, сообщи об этом администрации колледжа, чтобы они могли исправить информацию на сайте.\n\nПрофиль: <a href=\"https://github.com/nekotyy\">тык</a>\nПроект: <a href=\"https://github.com/nekotyy/misis-rasp-bot\">тык</a>\n\nЕсли понравилось, поставь звездочку на GitHub";
-        let screen = settings_screen(user.as_ref(), miniapp_url);
+        let screen = settings_screen(user.as_ref());
         return Ok(Some(vec![
             BotAction {
                 method: "editMessageText".into(),
@@ -704,7 +710,7 @@ pub fn route_stateful_in_transaction(
         let (text, keyboard, answer) = if is_room {
             crate::database::clear_audience_in_transaction(tx, "telegram", id)?;
             let updated = crate::database::get_user(tx, "telegram", id)?;
-            let screen = settings_screen(updated.as_ref(), miniapp_url);
+            let screen = settings_screen(updated.as_ref());
             (screen.text, Some(screen.keyboard), "Кабинет отвязан")
         } else {
             crate::database::clear_user_subscription_in_transaction(tx, "telegram", id)?;
@@ -756,7 +762,7 @@ pub fn route_stateful_in_transaction(
             tx, "telegram", id, enabled, now,
         )?;
         let updated = crate::database::get_user(tx, "telegram", id)?;
-        let screen = settings_screen(updated.as_ref(), miniapp_url);
+        let screen = settings_screen(updated.as_ref());
         return Ok(Some(vec![
             BotAction {
                 method: "editMessageText".into(),
@@ -1209,9 +1215,9 @@ mod route_tests {
             "https://example.org/app",
         )
         .unwrap();
-        assert!(actions[0].payload["reply_markup"]
+        assert!(!actions[0].payload["reply_markup"]
             .to_string()
-            .contains("https://example.org/app"));
+            .contains("web_app"));
         let callback = json!({"callback_query":{"id":"x","message":{"chat":{"id":1}},"data":"schedule:today"}});
         let actions = route_update(&callback, None, None, today, false).unwrap();
         assert_eq!(actions.len(), 2);
@@ -1304,9 +1310,9 @@ mod bells_tests {
 mod settings_tests {
     use super::*;
     #[test]
-    fn settings_keep_miniapp_navigation_and_notification_state() {
+    fn settings_keep_notification_state_without_miniapp_button() {
         let user:UserRecord=serde_json::from_value(json!({"platform":"telegram","user_id":1,"subscription_type":"teacher","subscription_key":"teacher:1","subscription_title":"<Иванов>","audience_subscription_key":"audience:2","audience_subscription_title":"101","is_admin":false,"is_editor":false,"homework_notifications_enabled":false,"delivery_disabled_auto":false,"created_at":"now","last_seen_at":"now"})).unwrap();
-        let screen = settings_screen(Some(&user), "https://example.org/app");
+        let screen = settings_screen(Some(&user));
         assert!(screen.text.contains("&lt;Иванов&gt;"));
         assert!(screen.text.contains("выключены"));
         let rows = screen.keyboard["inline_keyboard"].as_array().unwrap();
@@ -1317,7 +1323,7 @@ mod settings_tests {
         assert!(rows
             .iter()
             .flat_map(|row| row.as_array().unwrap().iter())
-            .any(|button| button["web_app"]["url"] == "https://example.org/app"));
+            .all(|button| button.get("web_app").is_none()));
     }
 }
 

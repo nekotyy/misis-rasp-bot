@@ -9,7 +9,6 @@
 - `src/` — бизнес-логика, SQLite, планировщик, outbox, Telegram, VK, Mini App API;
 - `tests/` — интеграционные и smoke-тесты;
 - `schema.sql` — схема SQLite;
-- `deploy/nginx/` — шаблоны nginx;
 - `miniapp_frontend/` — React-клиент Mini App;
 - `docs/` — план, журнал переноса, ADR и передача;
 - `runtime/` — рабочие данные контейнера, не коммитятся.
@@ -41,7 +40,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ```
 
-Если менялись Docker, compose, env или nginx:
+Если менялись Docker, compose или env:
 
 ```bash
 docker compose config
@@ -72,7 +71,7 @@ docker compose config
 - не коммитьте `.env`, токены, cookies и сертификаты;
 - Mini App API проверяет подписи Telegram/VK и сессии; не ослабляйте проверки;
 - админские маршруты Rust закрыты; не открывайте их без аутентификации, CSRF и аудита;
-- внешний доступ — только через nginx и HTTPS;
+- сервис бота развертывается без публичного HTTP, для отдельной публикации Mini App API нужен HTTPS;
 - при добавлении admin-функции проверьте права, логирование и аудит.
 
 ## 8. Telegram и VK

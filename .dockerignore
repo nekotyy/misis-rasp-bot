@@ -10,6 +10,7 @@ miniapp_frontend
 runtime
 storage
 .env
+.env.*
 bot.db
 *.db
 *.db-wal

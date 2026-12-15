@@ -10,10 +10,8 @@
 .env
 .env.local
 
-# Сертификаты
-deploy/certs/*.pem
-deploy/certs/*.key
-!deploy/certs/.gitkeep
+# Локальные ключи и сертификаты
+deploy/certs/
 
 # Mini App frontend
 miniapp_frontend/node_modules

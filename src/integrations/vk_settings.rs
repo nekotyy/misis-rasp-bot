@@ -330,6 +330,13 @@ impl VkSettingsFlow {
             "мини-приложение" | "приложение" | "mini app" | "/app"
         ) || normalized.starts_with("/app ")
         {
+            if context.settings.miniapp_url.is_empty() {
+                return Ok(Some(vec![text_action(
+                    peer_id,
+                    "Мини-приложение недоступно. Расписание можно посмотреть в меню бота.".into(),
+                    Some(settings_keyboard(user)),
+                )]));
+            }
             let text = "Расписание пар ОПК\n\nИнтерактивное мини-приложение с расписанием пар и историей изменений доступно прямо внутри ВКонтакте по кнопке ниже:\n\nОфициальное сообщество: https://vk.ru/nekotyopk";
             return Ok(Some(vec![text_action(
                 peer_id,
@@ -610,7 +617,6 @@ fn settings_keyboard(user: &UserRecord) -> Value {
     };
     let mut rows: Vec<Vec<String>> = vec![
         vec!["Пройденные пары".into()],
-        vec!["Мини-приложение".into()],
         vec![
             "Обратная связь".into(),
             "Поддержка".into(),
@@ -1169,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_keyboard_matches_python_rows() {
+    fn settings_keyboard_omits_miniapp_button() {
         let user = UserRecord {
             platform: "vk".into(),
             user_id: 1,
@@ -1201,12 +1207,12 @@ mod tests {
             .map(|row| row[0]["action"]["label"].as_str().unwrap())
             .collect();
         assert_eq!(labels[0], "Пройденные пары");
-        assert_eq!(labels[1], "Мини-приложение");
-        assert_eq!(labels[2], "Обратная связь");
-        assert_eq!(labels[3], "Персонализация");
-        assert_eq!(labels[4], "О проекте");
-        assert_eq!(labels[5], "Помощь");
-        assert_eq!(labels[6], "Отключить уведомления");
+        assert!(!labels.contains(&"Мини-приложение"));
+        assert_eq!(labels[1], "Обратная связь");
+        assert_eq!(labels[2], "Персонализация");
+        assert_eq!(labels[3], "О проекте");
+        assert_eq!(labels[4], "Помощь");
+        assert_eq!(labels[5], "Отключить уведомления");
         assert!(labels.contains(&"Отписаться от группы"));
         assert_eq!(labels.last().copied(), Some("Назад в меню"));
     }

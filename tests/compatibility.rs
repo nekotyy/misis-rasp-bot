@@ -707,6 +707,25 @@ fn telegram_app_and_about_keep_configured_url_and_settings_navigation() {
         payload["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"],
         "https://example.test/app"
     );
+    let disabled_settings = Settings::from_map(&Default::default()).unwrap();
+    let disabled_context = EngineContext {
+        settings: &disabled_settings,
+        ..context
+    };
+    let mut disabled_app = app.clone();
+    disabled_app["update_id"] = json!(334);
+    assert!(matches!(
+        engine
+            .handle(&mut db, &disabled_app, &disabled_context)
+            .unwrap(),
+        HandleOutcome::Handled
+    ));
+    let row = misis_rasp_core::outbox::get(&db, "telegram-update:334:0")
+        .unwrap()
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&row.payload_json).unwrap();
+    assert!(payload.get("reply_markup").is_none());
+    assert!(payload["text"].as_str().unwrap().contains("недоступно"));
     let about = json!({"update_id":331,"callback_query":{"id":"cb","from":{"id":42},"message":{"message_id":7,"chat":{"id":42}},"data":"settings:about"}});
     assert!(matches!(
         engine.handle(&mut db, &about, &context).unwrap(),
