@@ -2,6 +2,7 @@ use crate::{format, subgroups, subscription, UserRecord};
 use serde_json::{json, Value};
 
 pub const GROUP_PROMPT:&str="<b>Укажи свою группу</b>\n\nНапиши группу в таком же формате, как и на сайте.\nНапример: <b>ИСП-25-1</b> или <b>МТО-25</b>\n\nРегистр не важен.";
+const NO_SCHEDULE_SUBSCRIPTION: &str = "У тебя ещё нет подписки на расписание.\n\nНапиши название учебной группы, например <b>ИСП-25-1</b>.";
 pub const GROUP_START:&str="Бот добавлен в группу.\n\nДля настройки уведомлений используй:\n/group_setup\nили\n/group_set ИСП-25-1\n\nТекущий статус: /group_status";
 pub fn start_keyboard(user: Option<&UserRecord>) -> Value {
     let mut rows = vec![
@@ -104,7 +105,7 @@ pub fn schedule_screen(
 ) -> Screen {
     let Some(snapshot) = snapshot else {
         let text = if !has_schedule_subscription(user) {
-            GROUP_PROMPT
+            NO_SCHEDULE_SUBSCRIPTION
         } else {
             "Расписание выбранной группы временно недоступно. Попробуй позже или проверь название группы через поиск."
         };
@@ -396,11 +397,8 @@ pub fn route_update_with_config(
             if msg.pointer("/chat/type").and_then(Value::as_str) != Some("private") {
                 return Some(vec![]);
             }
-            if user.is_none_or(|u| {
-                u.subscription_key.as_ref().is_none_or(|s| s.is_empty())
-                    || u.subscription_title.as_ref().is_none_or(|s| s.is_empty())
-            }) {
-                return Some(vec![message(chat_id, GROUP_PROMPT, None)]);
+            if !has_schedule_subscription(user) {
+                return Some(vec![message(chat_id, NO_SCHEDULE_SUBSCRIPTION, None)]);
             }
             return Some(vec![message(
                 chat_id,
@@ -481,20 +479,16 @@ pub fn route_update_with_config(
         return Some(actions);
     }
     let screen = match data {
-        "start:rasp" => {
-            if user.is_none_or(|u| {
-                u.subscription_key.as_ref().is_none_or(|s| s.is_empty())
-                    || u.subscription_title.as_ref().is_none_or(|s| s.is_empty())
-            }) {
-                Screen {
-                    text: GROUP_PROMPT.into(),
-                    keyboard: Value::Null,
-                }
-            } else {
-                Screen {
-                    text: "Выбери нужный вариант расписания.".into(),
-                    keyboard: crate::notification::telegram_keyboard(),
-                }
+        "start:rasp" => Screen {
+            text: NO_SCHEDULE_SUBSCRIPTION.into(),
+            keyboard: Value::Null,
+        },
+        "schedule:today" | "schedule:tomorrow" | "schedule:day_after"
+            if !has_schedule_subscription(user) =>
+        {
+            Screen {
+                text: NO_SCHEDULE_SUBSCRIPTION.into(),
+                keyboard: Value::Null,
             }
         }
         "schedule:today" | "schedule:tomorrow" | "schedule:day_after" => schedule_screen(
@@ -1287,7 +1281,7 @@ mod schedule_tests {
         );
         assert_eq!(
             schedule_screen("today", None, None, today, false).text,
-            GROUP_PROMPT
+            NO_SCHEDULE_SUBSCRIPTION
         );
     }
 }
@@ -1308,7 +1302,7 @@ mod route_tests {
         let rasp = json!({"message":{"chat":{"id":1,"type":"private"},"text":"/rasp"}});
         assert_eq!(
             route_update(&rasp, None, None, today, false).unwrap()[0].payload["text"],
-            GROUP_PROMPT
+            NO_SCHEDULE_SUBSCRIPTION
         );
         let group_rasp = json!({"message":{"chat":{"id":-1,"type":"group"},"text":"/rasp"}});
         assert!(route_update(&group_rasp, None, None, today, false)

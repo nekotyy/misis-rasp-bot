@@ -271,7 +271,14 @@ fn missing_subscriptions_get_setup_help_and_service_commands_stay_out_of_support
             "99".into(),
         )]))
         .unwrap();
-    let groups = GroupCatalog::default();
+    let groups = GroupCatalog::new(vec![GroupInfo {
+        department_id: 1,
+        department_code: "ИСП".into(),
+        department_name: "Отделение".into(),
+        group_name: "ИСП-25-1".into(),
+        schedule_id: Some(123),
+        url: "https://example.test/rasp/123".into(),
+    }]);
     let search = SearchCatalog::default();
     let context = EngineContext {
         settings: &settings,
@@ -320,6 +327,32 @@ fn missing_subscriptions_get_setup_help_and_service_commands_stay_out_of_support
         .unwrap();
     assert!(!support.payload_json.contains("/rasp"));
     assert!(!support.payload_json.contains("/settings"));
+
+    for (id, chat, kind, expected) in [
+        (5, 43, "private", "У тебя ещё нет подписки на расписание."),
+        (6, TELEGRAM_CHAT, "supergroup", "/group_set ИСП-25-1"),
+    ] {
+        let update = json!({"update_id":id,"callback_query":{"id":format!("tomorrow-{id}"),"from":{"id":43},"message":{"chat":{"id":chat,"type":kind}},"data":"schedule:tomorrow"}});
+        telegram.handle(&mut db, &update, &context).unwrap();
+        let response = misis_rasp_core::outbox::get(&db, &format!("telegram-update:{id}:0"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.peer_key, chat.to_string());
+        assert!(
+            response.payload_json.contains(expected),
+            "{}",
+            response.payload_json
+        );
+    }
+    let mut group_name = telegram_message(7, json!({"id":43,"type":"private"}), "ИСП-25-1");
+    group_name["message"]["from"]["id"] = json!(43);
+    telegram.handle(&mut db, &group_name, &context).unwrap();
+    let subscription = database::get_user(&db, "telegram", 43).unwrap().unwrap();
+    assert_eq!(subscription.subscription_key.as_deref(), Some("group:123"));
+    let chat = database::get_user(&db, "telegram", TELEGRAM_CHAT)
+        .unwrap()
+        .unwrap();
+    assert!(chat.subscription_key.is_none());
 
     let mut vk = VkEngine::default();
     let tx = db.transaction().unwrap();
