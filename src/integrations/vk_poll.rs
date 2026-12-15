@@ -262,7 +262,7 @@ impl VkLongPoll {
         let fetched = async {
             let response = self
                 .client
-                .post(server)
+                .get(server)
                 .query(&[
                     ("act", "a_check"),
                     ("key", key),

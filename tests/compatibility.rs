@@ -1201,6 +1201,7 @@ async fn vk_poll_uses_saved_position_after_server_refresh() {
                     r#"{{"response":{{"server":"http://{addr}/poll","key":"test","ts":"100"}}}}"#
                 )
             } else {
+                assert!(req.starts_with("GET /poll?"));
                 assert!(req.contains("ts=42"));
                 r#"{"ts":"43","updates":[{"event_id":"e1"}]}"#.into()
             };
@@ -1440,7 +1441,7 @@ async fn telegram_poll_only_acknowledges_events_saved_in_outbox() {
 }
 
 #[tokio::test]
-async fn telegram_fetches_missing_schedule_before_queuing_response() {
+async fn telegram_refetches_stale_college_schedule_before_queuing_response() {
     use std::io::{Read, Write};
     use std::time::Duration;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1456,6 +1457,8 @@ async fn telegram_fetches_missing_schedule_before_queuing_response() {
                 r#"{"ok":true,"result":[{"update_id":30,"callback_query":{"id":"cb","from":{"id":42},"message":{"chat":{"id":42}},"data":"schedule:today"}}]}"#
             } else {
                 assert!(request.starts_with("GET /rasp/123 "));
+                let request = request.to_ascii_lowercase();
+                assert!(request.contains("\r\nuser-agent: misis-rasp-bot/"));
                 r#"<div id="titleF">ИСП-25</div><div class="titleDate">8 ноября</div><div class="rasp"><table><tr><th>Номер</th></tr><tr><td>1</td><td>Физика</td><td>Иванов</td><td>101</td></tr></table></div>"#
             };
             write!(
@@ -1487,6 +1490,37 @@ async fn telegram_fetches_missing_schedule_before_queuing_response() {
     let mut db = rusqlite::Connection::open_in_memory().unwrap();
     misis_rasp_core::database::initialize(&mut db).unwrap();
     db.execute("INSERT INTO users(platform,user_id,subscription_type,subscription_key,subscription_title,group_name,schedule_id,created_at,last_seen_at) VALUES ('telegram',42,'group','group:123','ИСП-25','ИСП-25',123,'now','now')", []).unwrap();
+    let old_snapshot = ScheduleSnapshot {
+        group_name: "ИСП-25".into(),
+        fetched_at: "2026-11-01T10:00:00".into(),
+        days: vec![DaySchedule {
+            date_iso: "2026-11-01".into(),
+            date_label: "1 ноября".into(),
+            lessons: vec![],
+            week_variant: None,
+            current_week_variant: None,
+        }],
+    };
+    misis_rasp_core::database::save_snapshot(
+        &mut db,
+        &misis_rasp_core::database::SnapshotInput {
+            snapshot_type: "current",
+            hash: "old",
+            snapshot: &old_snapshot,
+            schedule_id: Some(123),
+            group_name: Some("ИСП-25"),
+            source_type: Some("group"),
+            source_key: Some("group:123"),
+            source_title: Some("ИСП-25"),
+            source_url: None,
+            archive_origin: None,
+            archive_dates: None,
+            archive_projected: false,
+            timezone: chrono_tz::Europe::Moscow,
+            created_at: "2026-11-01T10:00:00",
+        },
+    )
+    .unwrap();
     let settings = misis_rasp_core::config::Settings::from_map(&Default::default()).unwrap();
     let groups = misis_rasp_core::group_catalog::GroupCatalog::default();
     let search = misis_rasp_core::search::SearchCatalog::default();

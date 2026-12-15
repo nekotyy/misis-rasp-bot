@@ -1,4 +1,4 @@
-﻿use std::net::SocketAddr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -69,7 +69,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Сеть каждого фонового задания не должна удерживать mutex веб-сервера.
     // Все подключения работают с той же проверенной базой в режиме WAL.
-    let outbox_conn = database::connect_existing(&settings.database_path)?;
     let schedule_conn = database::connect_existing(&settings.database_path)?;
 
     let db_mutex = Arc::new(Mutex::new(conn));
@@ -90,17 +89,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // 1. Фоновый воркер доставки сообщений из outbox
-    let sched_outbox = scheduler.clone();
-    let db_outbox = Arc::new(Mutex::new(outbox_conn));
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let now = chrono::Utc::now().timestamp() as f64;
-            let mut db = db_outbox.lock().await;
-            let _ = sched_outbox.process_outbox_batch(&mut db, 30, now).await;
+    for platform in ["telegram", "vk"] {
+        for _ in 0..2 {
+            let conn = database::connect_existing(&settings_arc.database_path)?;
+            tokio::spawn(misis_rasp_core::notification::run_outbox_worker(
+                conn,
+                transport.clone(),
+                platform,
+                shutdown_rx.clone(),
+            ));
         }
-    });
+    }
 
     // 2. Фоновый планировщик синхронизации расписания
     let sched_sync = scheduler.clone();
@@ -127,19 +126,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     tokio::spawn(async move {
-        while sync_rx.recv().await.is_some() {
+        let mut notify = false;
+        loop {
             let now = chrono::Utc::now();
             let now_dt = sched_sync.local_time(now);
             let now_ts = now.timestamp() as f64;
             let mut db = db_sync.lock().await;
-            if sched_sync
-                .sync_active_sources(&mut db, now_dt, now_ts)
+            match sched_sync
+                .sync_active_sources(&mut db, now_dt, now_ts, notify)
                 .await
-                .is_err()
             {
-                eprintln!("Не удалось выполнить синхронизацию расписания");
+                Ok(Some(report)) => println!(
+                    "Синхронизация расписания. Обновлено {}, с ошибками {}.",
+                    report.updated, report.failed
+                ),
+                Ok(None) => {}
+                Err(error) => eprintln!("Не удалось выполнить синхронизацию расписания: {error}"),
             }
-            sync_trigger.finished();
+            drop(db);
+            if notify {
+                sync_trigger.finished();
+            }
+            if sync_rx.recv().await.is_none() {
+                break;
+            }
+            notify = true;
         }
     });
 
@@ -457,7 +468,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 5. Работник административных задач: перепарсинг и эталоны требуют сети,
     // поэтому выполняются вне транзакции события, а отчёт уходит в outbox.
     {
-        let worker_db = db_mutex.clone();
+        let worker_db = Arc::new(Mutex::new(database::connect_existing(
+            &settings_arc.database_path,
+        )?));
         let worker_scheduler = scheduler.clone();
         let worker_shutdown = shutdown_rx.clone();
         std::thread::spawn(move || {
@@ -501,13 +514,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &mut db,
                                     worker_scheduler.local_time(now),
                                     now.timestamp() as f64,
+                                    true,
                                 )
                                 .await
                             {
-                                Ok(_) => (
-                                    true,
-                                    "Перепарсинг завершён: снимки активных источников обновлены."
-                                        .to_string(),
+                                Ok(Some(report)) => (
+                                    report.updated > 0,
+                                    format!(
+                                        "Обновлено источников: {}. Не удалось обновить: {}.",
+                                        report.updated, report.failed
+                                    ),
+                                ),
+                                Ok(None) => (
+                                    false,
+                                    "Синхронизация расписания уже выполняется.".into(),
                                 ),
                                 Err(error) => (false, format!("Перепарсинг не удался: {error}")),
                             }

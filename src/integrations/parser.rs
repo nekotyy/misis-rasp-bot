@@ -380,6 +380,8 @@ mod university_tests {
     }
 }
 
+pub(crate) const SCHEDULE_USER_AGENT: &str = concat!("misis-rasp-bot/", env!("CARGO_PKG_VERSION"));
+
 pub struct ScheduleParser {
     college_base: String,
     university_base: String,
@@ -408,7 +410,10 @@ impl ScheduleParser {
         Ok(Self {
             college_base: base,
             university_base: university_url.trim_end_matches('/').into(),
-            client: reqwest::Client::builder().timeout(timeout).build()?,
+            client: reqwest::Client::builder()
+                .user_agent(SCHEDULE_USER_AGENT)
+                .timeout(timeout)
+                .build()?,
             retries: retries.max(1),
             backoff,
         })

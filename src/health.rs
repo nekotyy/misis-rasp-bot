@@ -90,6 +90,7 @@ pub struct SiteStatus {
 pub async fn check_site(url: &str) -> SiteStatus {
     let started = Instant::now();
     let client = match reqwest::Client::builder()
+        .user_agent(crate::parser::SCHEDULE_USER_AGENT)
         .timeout(Duration::from_secs(3))
         .connect_timeout(Duration::from_secs(3))
         .build()

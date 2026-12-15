@@ -1,4 +1,4 @@
-﻿//! Приём VK long poll в рабочем процессе: сеть без блокировки SQLite,
+//! Приём VK long poll в рабочем процессе: сеть без блокировки SQLite,
 //! обработка события в транзакции и сдвиг позиции только после записи ответов.
 
 use chrono::Utc;
@@ -253,12 +253,17 @@ fn enqueue_actions(
             .map(|n| n.to_string())
             .unwrap_or_else(|| format!("{}:{id}", action.method));
         let metadata = serde_json::json!({"campaign_type": "interactive"});
+        let mut payload = action.payload.clone();
+        if action.method == "messages.send" {
+            payload["random_id"] =
+                serde_json::json!(crate::notification::vk_random_id(&id, "send"));
+        }
         let item = crate::outbox::Delivery {
             id: &id,
             platform: "vk",
             peer: &peer,
             method: &action.method,
-            payload: &action.payload,
+            payload: &payload,
             metadata: &metadata,
             ttl: inline_ttl(&action.method),
         };
@@ -595,6 +600,29 @@ pub async fn run_until_shutdown(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn assigns_a_vk_random_id_for_each_delivery() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::outbox::SCHEMA).unwrap();
+        let action = crate::vk_engine::vk_send_message(42, "Одинаковый ответ", None);
+        let tx = db.transaction().unwrap();
+        enqueue_actions(&tx, "first", std::slice::from_ref(&action), 100.0).unwrap();
+        enqueue_actions(&tx, "second", &[action], 100.0).unwrap();
+        tx.commit().unwrap();
+
+        let random_id = |id| {
+            let row = crate::outbox::get(&db, id).unwrap().unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&row.payload_json).unwrap();
+            payload["random_id"].as_i64().unwrap()
+        };
+        let first = random_id("vk-first:0");
+        let second = random_id("vk-second:0");
+        let range = 1..=i64::from(i32::MAX);
+        assert!(range.contains(&first));
+        assert!(range.contains(&second));
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn group_id_is_read_from_every_known_response_shape() {

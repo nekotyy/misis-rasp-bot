@@ -657,6 +657,26 @@ fn audit_delivery(
 }
 
 /// Один проход устойчивой очереди без брокера; каждое задание хранится в SQLite.
+pub async fn run_outbox_worker(
+    mut db: rusqlite::Connection,
+    transport: std::sync::Arc<ApiTransport>,
+    platform: &'static str,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    while !*shutdown.borrow() {
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        match drain_once(&mut db, &transport, platform, now, 1).await {
+            Ok(outcomes) if !outcomes.is_empty() => continue,
+            Ok(_) => {}
+            Err(error) => eprintln!("Ошибка воркера доставки {platform}: {error}"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
+            changed = shutdown.changed() => if changed.is_err() { break; },
+        }
+    }
+}
+
 pub async fn drain_once(
     db: &mut rusqlite::Connection,
     transport: &ApiTransport,

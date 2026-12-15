@@ -4,12 +4,18 @@ use tokio::sync::Mutex;
 
 use crate::config::Settings;
 use crate::database::{cleanup_database, daily_baseline_source_keys, get_active_sources};
-use crate::notification::{drain_once, ApiTransport, ProcessOutcome};
+use crate::notification::ApiTransport;
 use crate::parser::ScheduleParser;
 use crate::sync::{
     apply_and_enqueue, finish_broadcast, ApplyOptions, AtomicApplyResult, DeliveryPlatforms,
     Source as SyncSource,
 };
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub updated: usize,
+    pub failed: usize,
+}
 
 pub struct Scheduler {
     pub settings: Settings,
@@ -57,42 +63,24 @@ impl Scheduler {
         now.with_timezone(&self.timezone).naive_local()
     }
 
-    /// Один шаг воркера доставки из `delivery_outbox` для Telegram и VK
-    pub async fn process_outbox_batch(
-        &self,
-        db: &mut rusqlite::Connection,
-        batch_size: usize,
-        now: f64,
-    ) -> Result<Vec<(String, ProcessOutcome)>, Box<dyn std::error::Error>> {
-        let mut all_outcomes = Vec::new();
-        // Обрабатываем очередь Telegram
-        let tg_outcomes = drain_once(db, &self.transport, "telegram", now, batch_size).await?;
-        all_outcomes.extend(tg_outcomes);
-
-        // Обрабатываем очередь VK
-        let vk_outcomes = drain_once(db, &self.transport, "vk", now, batch_size).await?;
-        all_outcomes.extend(vk_outcomes);
-
-        Ok(all_outcomes)
-    }
-
     /// Проверка изменений расписания для всех активных групп и преподавателей
     pub async fn sync_active_sources(
         &self,
         db: &mut rusqlite::Connection,
         now_dt: chrono::NaiveDateTime,
         now_ts: f64,
-    ) -> Result<Vec<AtomicApplyResult>, Box<dyn std::error::Error>> {
+        notify: bool,
+    ) -> Result<Option<SyncReport>, Box<dyn std::error::Error>> {
         let _guard = match self.sync_lock.try_lock() {
-            Ok(g) => g,
-            Err(_) => return Ok(vec![]), // Пропускаем шаг, если предыдущая синхронизация ещё выполняется
+            Ok(guard) => guard,
+            Err(_) => return Ok(None),
         };
 
         let sources = get_active_sources(db)?;
-        let mut outcomes = Vec::new();
+        let mut report = SyncReport::default();
 
         let options = ApplyOptions {
-            notify: true,
+            notify,
             trust_empty: false,
             observed_dates: None,
             manual_origin: "scheduler",
@@ -115,34 +103,21 @@ impl Scheduler {
                 schedule_id: source_row.schedule_id,
             };
 
-            // Скачиваем свежий снимок расписания
-            let fetched = match source_row.source_type.as_str() {
-                "group" => {
-                    if let Some(id) = source_row.schedule_id {
-                        self.parser.parse(id, now_dt).await.ok()
-                    } else if !source_row.source_url.is_empty() {
-                        self.parser
-                            .parse_from_url(&source_row.source_url, now_dt)
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    }
-                }
-                "teacher" => {
-                    if !source_row.source_url.is_empty() {
-                        self.parser
-                            .parse_from_url(&source_row.source_url, now_dt)
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
+            let fetched = match (
+                source_row.source_type.as_str(),
+                source_row.schedule_id,
+                source_row.source_url.is_empty(),
+            ) {
+                ("group", Some(id), _) => self.parser.parse(id, now_dt).await.ok(),
+                ("group" | "teacher", _, false) => self
+                    .parser
+                    .parse_from_url(&source_row.source_url, now_dt)
+                    .await
+                    .ok(),
+                _ => continue,
             };
-
             let Some((snapshot, hash)) = fetched else {
+                report.failed += 1;
                 continue;
             };
 
@@ -155,13 +130,17 @@ impl Scheduler {
                 &platforms,
                 now_ts,
             )?;
-            outcomes.push(outcome);
+            if matches!(outcome, AtomicApplyResult::RejectedEmpty) {
+                report.failed += 1;
+            } else {
+                report.updated += 1;
+            }
 
             // Небольшая пауза между запросами к сайту МИСИС, чтобы не перегружать сервер
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        Ok(outcomes)
+        Ok(Some(report))
     }
 
     /// Ежедневное сохранение базового снимка `daily_baseline`
@@ -312,8 +291,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_reports_successful_and_failed_sources_and_saves_current_snapshot() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new()
+            .route(
+                "/rasp/1",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["user-agent"], crate::parser::SCHEDULE_USER_AGENT);
+                    "<div id='titleF'>Группа</div><div class='titleDate'>15 декабря</div>                     <div class='rasp'><table><tr><th>Номер</th></tr>                     <tr><td>1</td><td>Физика</td><td>Иванов</td><td>101</td></tr></table></div>"
+                }),
+            )
+            .route(
+                "/rasp/2",
+                axum::routing::get(|| async { axum::http::StatusCode::NOT_FOUND }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut settings = test_settings();
+        settings.schedule_url = format!("{base}/rasp");
+        let transport = Arc::new(
+            ApiTransport::new(&base, &base, String::new(), String::new(), "5.131").unwrap(),
+        );
+        let scheduler = Scheduler::new(settings, transport).unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        for group in [1, 2] {
+            db.execute(
+                "INSERT INTO users(platform,user_id,subscription_type,subscription_key,subscription_title,schedule_id,created_at,last_seen_at) VALUES ('telegram',?1,'group',?2,'Группа',?1,'now','now')",
+                rusqlite::params![group, format!("group:{group}")],
+            )
+            .unwrap();
+        }
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+
+        let report = scheduler
+            .sync_active_sources(&mut db, now, 100.0, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            Some(SyncReport {
+                updated: 1,
+                failed: 1
+            })
+        );
+        let saved = crate::database::latest_snapshot(&db, "current", Some(1), Some("group:1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.content.days[0].lessons[0].subject, "Физика");
+        assert!(
+            crate::database::latest_snapshot(&db, "current", Some(2), Some("group:2"))
+                .unwrap()
+                .is_none()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn outbox_batch_processes_and_handles_network_retry() {
-        let settings = test_settings();
         // Используем фиктивный адрес 127.0.0.1:9, к которому не подключиться -> сетевая ошибка
         let transport = Arc::new(
             ApiTransport::new(
@@ -325,8 +363,6 @@ mod tests {
             )
             .unwrap(),
         );
-        let scheduler = Scheduler::new(settings, transport).unwrap();
-
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         crate::database::initialize(&mut db).unwrap();
 
@@ -343,13 +379,12 @@ mod tests {
         };
         crate::outbox::enqueue(&mut db, &[delivery], 100.0).unwrap();
 
-        let outcomes = scheduler
-            .process_outbox_batch(&mut db, 10, 100.0)
+        let outcomes = crate::notification::drain_once(&mut db, &transport, "telegram", 100.0, 10)
             .await
             .unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].0, "msg_outbox_test");
-        assert_eq!(outcomes[0].1, ProcessOutcome::Retry);
+        assert_eq!(outcomes[0].1, crate::notification::ProcessOutcome::Retry);
 
         // Проверяем, что статус сообщения обновился на pending для повторной попытки
         let row = crate::outbox::get(&db, "msg_outbox_test").unwrap().unwrap();

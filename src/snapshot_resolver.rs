@@ -27,7 +27,11 @@ pub async fn resolve(
             .and_then(crate::sources::university_kind)
             .is_some();
     if let Some(snapshot) = cached.as_ref() {
-        if !university || valid_cached_variant {
+        let today = now.date().to_string();
+        let usable_college_cache = !university
+            && (snapshot.fetched_at.starts_with(&today)
+                || snapshot.days.iter().any(|day| day.date_iso >= today));
+        if usable_college_cache || (university && valid_cached_variant) {
             return Ok(Some(snapshot.clone()));
         }
     }
