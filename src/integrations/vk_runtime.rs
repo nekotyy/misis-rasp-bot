@@ -4,7 +4,7 @@
 use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::{watch, Mutex};
 
 use crate::{
@@ -17,8 +17,9 @@ use crate::{
     telegram_engine::EngineContext,
     telegram_ui::BotAction,
     vk_engine::{
-        is_vk_group_setup_reply, vk_group_setup_input, vk_message, vk_normalized_text,
-        vk_payload_command, VkEngine, VkPrepared,
+        is_schedule_request, is_schedule_search, is_vk_group_setup_reply, vk_group_setup_input,
+        vk_message, vk_normalized_text, vk_payload_command, vk_schedule_keyboard, vk_send_message,
+        vk_simple_keyboard, VkEngine, VkPrepared, VK_CHAT_PEER_THRESHOLD,
     },
     vk_poll::{Deduplicator, PollResult, VkLongPoll},
 };
@@ -187,6 +188,7 @@ pub struct VkRuntime {
     pub poll: VkLongPoll,
     pub engine: VkEngine,
     pub dedup: Deduplicator,
+    awaiting_search: HashSet<i64>,
 }
 
 impl VkRuntime {
@@ -195,6 +197,7 @@ impl VkRuntime {
             poll,
             engine: VkEngine::default(),
             dedup: Deduplicator::new(2000),
+            awaiting_search: HashSet::new(),
         }
     }
 }
@@ -335,8 +338,9 @@ async fn denied_group_setup(
     denied
 }
 
-async fn prepare_chat_searches(
+async fn prepare_searches(
     updates: &[Value],
+    awaiting_search: &mut HashSet<i64>,
     context: &EngineContext<'_>,
     parser: Option<&ScheduleParser>,
 ) -> HashMap<usize, Vec<BotAction>> {
@@ -351,7 +355,7 @@ async fn prepare_chat_searches(
         let Some(peer) = message
             .get("peer_id")
             .and_then(Value::as_i64)
-            .filter(|id| *id >= crate::vk_engine::VK_CHAT_PEER_THRESHOLD)
+            .filter(|id| *id > 0)
         else {
             continue;
         };
@@ -363,10 +367,51 @@ async fn prepare_chat_searches(
             continue;
         }
         let text = vk_normalized_text(message);
-        let query = match text.split_once(char::is_whitespace) {
-            Some(("/find", query)) => query.trim(),
-            _ if text == "/find" => "",
-            _ => continue,
+        let is_chat = peer >= VK_CHAT_PEER_THRESHOLD;
+        let query = if is_chat {
+            match text.split_once(char::is_whitespace) {
+                Some(("/find", query)) => query.trim(),
+                _ if text == "/find" => "",
+                _ => continue,
+            }
+        } else {
+            let command = vk_payload_command(message);
+            if is_schedule_search(command.as_deref().unwrap_or(&text)) {
+                awaiting_search.insert(peer);
+                actions.insert(
+                    index,
+                    vec![vk_send_message(
+                        peer,
+                        "Введи название группы, фамилию преподавателя или номер кабинета для поиска:",
+                        Some(vk_simple_keyboard(&[&["Назад в меню"]])),
+                    )],
+                );
+                continue;
+            }
+            if !awaiting_search.contains(&peer) {
+                continue;
+            }
+            if command.is_some()
+                || text.starts_with('/')
+                || is_schedule_request(&text)
+                || matches!(
+                    text.as_str(),
+                    "назад в меню"
+                        | "меню"
+                        | "начать"
+                        | "start"
+                        | "админка"
+                        | "дополнительно"
+                        | "настройки"
+                )
+            {
+                awaiting_search.remove(&peer);
+                continue;
+            }
+            if text.is_empty() {
+                continue;
+            }
+            &text
         };
         let text = if query.is_empty() {
             "Укажи название после команды, например /find ИСП-25-1.".into()
@@ -386,12 +431,15 @@ async fn prepare_chat_searches(
                         match crate::search_preview::resolve(&conn, parser, target, context.now)
                             .await
                         {
-                            Ok(snapshot) => crate::format::format_search_snapshot(
-                                &target.title,
-                                &snapshot,
-                                context.now.date(),
-                                false,
-                            ),
+                            Ok(snapshot) => {
+                                awaiting_search.remove(&peer);
+                                crate::format::format_search_snapshot(
+                                    &target.title,
+                                    &snapshot,
+                                    context.now.date(),
+                                    false,
+                                )
+                            }
                             Err(_) => "Расписание временно недоступно. Попробуй позже.".into(),
                         }
                     } else {
@@ -409,14 +457,12 @@ async fn prepare_chat_searches(
                 ),
             }
         };
-        actions.insert(
-            index,
-            vec![crate::vk_engine::vk_send_message(
-                peer,
-                &text,
-                Some(crate::vk_engine::vk_schedule_keyboard()),
-            )],
-        );
+        let keyboard = if is_chat {
+            vk_schedule_keyboard()
+        } else {
+            vk_simple_keyboard(&[&["Найти расписание"], &["Назад в меню"]])
+        };
+        actions.insert(index, vec![vk_send_message(peer, &text, Some(keyboard))]);
     }
     actions
 }
@@ -434,7 +480,7 @@ pub async fn poll_once(
         .await
         .map_err(VkPollError::Transport)?;
     crate::health::mark_vk_ok();
-    let (ts, updates) = match batch {
+    let (ts, mut updates) = match batch {
         PollResult::Batch { ts, updates } => (ts, updates),
         PollResult::Refreshed => {
             return Ok(VkPollResult {
@@ -449,6 +495,11 @@ pub async fn poll_once(
             })
         }
     };
+    let mut batch_keys = HashSet::new();
+    updates.retain(|update| {
+        !runtime.dedup.seen(update)
+            && crate::vk_poll::dedup_key(update).is_none_or(|key| batch_keys.insert(key))
+    });
     let mut processed = 0;
     if !updates.is_empty() {
         let timezone: chrono_tz::Tz = settings.app_timezone.parse().map_err(|_| {
@@ -481,16 +532,14 @@ pub async fn poll_once(
             now: now_naive,
             timestamp: now.timestamp() as f64,
         };
-        let mut searches = prepare_chat_searches(&updates, &context, parser).await;
+        let mut awaiting_search = runtime.awaiting_search.clone();
+        let mut searches = prepare_searches(&updates, &mut awaiting_search, &context, parser).await;
         let mut conn = db.lock().await;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(VkPollError::Database)?;
         let mut fresh = Vec::new();
         for (index, update) in updates.iter().enumerate() {
-            if runtime.dedup.seen(update) {
-                continue;
-            }
             let key = crate::vk_poll::dedup_key(update)
                 .unwrap_or_else(|| format!("batch-{ts}-{processed}"));
             if denied[index] {
@@ -599,6 +648,7 @@ pub async fn poll_once(
             processed += 1;
         }
         tx.commit().map_err(VkPollError::Database)?;
+        runtime.awaiting_search = awaiting_search;
         for update in &fresh {
             runtime.dedup.remember(update);
         }

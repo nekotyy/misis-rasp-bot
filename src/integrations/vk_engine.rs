@@ -819,8 +819,7 @@ impl VkEngine {
         if let Some(input) = chat_input.or_else(|| {
             (!is_chat
                 && self.awaiting_group.contains(&actor_id)
-                && !text.is_empty()
-                && !text.starts_with('/')
+                && is_vk_group_setup_reply(&normalized)
                 && !is_schedule_request(&cmd))
             .then_some(text.as_str())
         }) {
@@ -1093,14 +1092,8 @@ impl VkEngine {
             return Ok(Some(vec![vk_send_message(peer_id, &bells_text, Some(kb))]));
         }
 
-        if matches!(cmd, "search" | "найти расписание" | "поиск") {
-            if is_chat {
-                return Ok(Some(vec![vk_send_message(peer_id, "Для поиска расписания отправь /find ИСП-25-1 с названием группы, фамилией преподавателя или номером аудитории.", None)]));
-            }
-            self.awaiting_group.insert(actor_id);
-            let prompt =
-                "Введи название группы, фамилию преподавателя или номер кабинета для поиска:";
-            return Ok(Some(vec![vk_send_message(peer_id, prompt, None)]));
+        if is_chat && is_schedule_search(cmd) {
+            return Ok(Some(vec![vk_send_message(peer_id, "Для поиска расписания отправь /find ИСП-25-1 с названием группы, фамилией преподавателя или номером аудитории.", None)]));
         }
 
         if matches!(cmd, "settings" | "/settings" | "настройки") {
@@ -2051,7 +2044,11 @@ pub(crate) fn vk_group_setup_input(text: &str) -> Option<&str> {
     None
 }
 
-fn is_schedule_request(cmd: &str) -> bool {
+pub(crate) fn is_schedule_search(cmd: &str) -> bool {
+    matches!(cmd, "search" | "найти расписание" | "поиск")
+}
+
+pub(crate) fn is_schedule_request(cmd: &str) -> bool {
     matches!(
         cmd,
         "/rasp"
