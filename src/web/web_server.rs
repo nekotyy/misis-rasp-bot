@@ -37,6 +37,24 @@ async fn admin_unavailable(_request: Request<axum::body::Body>, _next: Next) -> 
     StatusCode::SERVICE_UNAVAILABLE
 }
 
+pub fn public_health_router(settings: &Settings) -> Router {
+    let telegram = !settings.telegram_bot_token.is_empty();
+    let vk = !settings.vk_bot_token.is_empty();
+    Router::new().route(
+        "/health",
+        get(move || async move {
+            let telegram_ok =
+                !telegram || crate::health::telegram_age_seconds().is_some_and(|age| age <= 120);
+            let vk_ok = !vk || crate::health::vk_age_seconds().is_some_and(|age| age <= 120);
+            if (telegram || vk) && telegram_ok && vk_ok {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }),
+    )
+}
+
 pub fn create_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -1360,6 +1378,34 @@ mod tests {
             db: Arc::new(Mutex::new(db)),
             settings: Arc::new(settings),
         }
+    }
+
+    #[tokio::test]
+    async fn public_health_checks_polling_and_exposes_only_health() {
+        let state = test_app_state();
+        let app = public_health_router(&state.settings);
+        let check = |path| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            check("/health").await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        crate::health::mark_telegram_ok();
+        assert_eq!(check("/health").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            check("/api/miniapp/v1/groups").await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            check("/api/metrics").await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]

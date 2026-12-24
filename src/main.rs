@@ -852,6 +852,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Веб-сервер запущен на http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    if std::env::var_os("RAILWAY_PUBLIC_DOMAIN").is_some() {
+        let public = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 8081))).await?;
+        let health = misis_rasp_core::web_server::public_health_router(&settings_arc);
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(public, health).await {
+                eprintln!("Ошибка публичной проверки состояния: {error}");
+            }
+        });
+    }
     let shutdown_notify = shutdown_tx.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
