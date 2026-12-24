@@ -20,3 +20,12 @@ jobs:
             https://misis-rasp-bot-production.up.railway.app/health)
           echo "HTTP $status"
           test "$status" = 200
+      - name: Verify public routes
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          for path in / /api/metrics /api/miniapp/v1/groups; do
+            status=$(curl --silent --show-error --max-time 10 --output /dev/null \
+              --write-out '%{http_code}' "https://misis-rasp-bot-production.up.railway.app$path")
+            echo "$path HTTP $status"
+            test "$status" = 404
+          done
