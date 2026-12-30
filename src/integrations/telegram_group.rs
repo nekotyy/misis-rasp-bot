@@ -118,6 +118,61 @@ fn action(chat: i64, text: &str) -> BotAction {
         payload: json!({"chat_id":chat,"text":text,"parse_mode":"HTML"}),
     }
 }
+pub fn record_chat(tx: &Transaction<'_>, update: &Value, now: &str) -> rusqlite::Result<bool> {
+    let event = update.get("my_chat_member");
+    let chat = event
+        .and_then(|event| event.get("chat"))
+        .or_else(|| update.pointer("/message/chat"))
+        .or_else(|| update.pointer("/callback_query/message/chat"));
+    let Some(chat) = chat else {
+        return Ok(false);
+    };
+    let Some(id) = chat["id"].as_i64().filter(|id| *id < 0) else {
+        return Ok(false);
+    };
+    if !matches!(chat["type"].as_str(), Some("group" | "supergroup")) {
+        return Ok(false);
+    }
+    let title = chat["title"].as_str().filter(|s| !s.is_empty());
+    let save = |id: i64, title: Option<&str>, member: bool| {
+        tx.execute(
+            "INSERT INTO telegram_chats(chat_id, title, is_member, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(chat_id) DO UPDATE SET title=COALESCE(excluded.title, telegram_chats.title),
+                 is_member=excluded.is_member, updated_at=excluded.updated_at",
+            rusqlite::params![id, title, member, now],
+        )
+    };
+    if let Some(new_id) = update["message"]["migrate_to_chat_id"]
+        .as_i64()
+        .filter(|id| *id < 0)
+    {
+        save(id, title, false)?;
+        save(new_id, title, true)?;
+        return Ok(true);
+    }
+    if let Some(old_id) = update["message"]["migrate_from_chat_id"]
+        .as_i64()
+        .filter(|id| *id < 0)
+    {
+        save(old_id, None, false)?;
+        save(id, title, true)?;
+        return Ok(true);
+    }
+    let member = match event {
+        None => true,
+        Some(event) => match event["new_chat_member"]["status"].as_str() {
+            Some("member" | "administrator" | "creator") => true,
+            Some("restricted") => event["new_chat_member"]["is_member"]
+                .as_bool()
+                .unwrap_or(false),
+            Some("left" | "kicked") => false,
+            _ => return Ok(false),
+        },
+    };
+    save(id, title, member)?;
+    Ok(false)
+}
+
 pub fn membership_actions(update: &Value) -> Option<Vec<BotAction>> {
     let event = update.get("my_chat_member")?;
     let chat = event.pointer("/chat/id")?.as_i64()?;

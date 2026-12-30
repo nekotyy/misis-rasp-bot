@@ -654,6 +654,12 @@ pub fn initialize(db: &mut Connection) -> Result<(), Box<dyn std::error::Error>>
             }
         }
         crate::telegram_engine::ensure_schema(db)?;
+        db.execute(
+            "INSERT OR IGNORE INTO telegram_chats(chat_id, title, updated_at)
+             SELECT user_id, substr(full_name, 11), last_seen_at FROM users
+             WHERE platform='telegram' AND user_id<0 AND full_name LIKE 'TG group: %'",
+            [],
+        )?;
     }
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
     Ok(())

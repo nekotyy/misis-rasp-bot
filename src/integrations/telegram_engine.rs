@@ -94,7 +94,11 @@ impl TelegramEngine {
             tx.commit()?;
             return Ok(HandleOutcome::Handled);
         }
-        if let Some(actions) = crate::telegram_group::membership_actions(update) {
+        let now = context.now.format("%Y-%m-%dT%H:%M:%S").to_string();
+        let migrated = crate::telegram_group::record_chat(&tx, update, &now)?;
+        if let Some(actions) =
+            crate::telegram_group::membership_actions(update).or_else(|| migrated.then(Vec::new))
+        {
             if !actions.is_empty() {
                 if let Some(chat) = update
                     .pointer("/my_chat_member/chat/id")
@@ -138,7 +142,6 @@ impl TelegramEngine {
             && (self.admin.interested(update)
                 || reset_user.is_some_and(|id| self.admin.has_user(id))))
         .then(|| self.admin.clone());
-        let now = context.now.format("%Y-%m-%dT%H:%M:%S").to_string();
         let actor = if let Some(chat) = group_chat {
             crate::telegram_ui::register_group_chat(&tx, update, &now)?;
             crate::database::get_user(&tx, "telegram", chat)?
@@ -400,7 +403,18 @@ impl TelegramEngine {
     }
 }
 pub fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS telegram_processed_updates(update_id INTEGER PRIMARY KEY,processed_at REAL NOT NULL); CREATE INDEX IF NOT EXISTS idx_telegram_processed_at ON telegram_processed_updates(processed_at);")
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS telegram_processed_updates(
+            update_id INTEGER PRIMARY KEY, processed_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_telegram_processed_at ON telegram_processed_updates(processed_at);
+        CREATE TABLE IF NOT EXISTS telegram_chats(
+            chat_id INTEGER PRIMARY KEY CHECK(chat_id < 0),
+            title TEXT,
+            is_member INTEGER CHECK(is_member IN (0, 1)),
+            updated_at TEXT NOT NULL
+        );",
+    )
 }
 pub fn enqueue_actions(
     db: &mut Connection,
@@ -1540,7 +1554,10 @@ mod membership_integration_tests {
                 .unwrap(),
             timestamp: 100.0,
         };
-        let update = serde_json::json!({"update_id":90,"my_chat_member":{"chat":{"id":-100},"old_chat_member":{"status":"left"},"new_chat_member":{"status":"member"}}});
+        let update = serde_json::json!({"update_id":90,"my_chat_member":{
+            "chat":{"id":-100,"type":"supergroup","title":"Группа без расписания"},
+            "old_chat_member":{"status":"left"},"new_chat_member":{"status":"member"}
+        }});
         let mut engine = TelegramEngine::default();
         assert!(matches!(
             engine.handle(&mut db, &update, &context).unwrap(),
@@ -1552,6 +1569,32 @@ mod membership_integration_tests {
         ));
         let count:i64=db.query_row("SELECT count(*) FROM delivery_outbox WHERE delivery_id LIKE 'telegram-update:90:%'",[],|r|r.get(0)).unwrap();
         assert_eq!(count, 1);
+        assert!(crate::database::get_user(&db, "telegram", -100)
+            .unwrap()
+            .is_none());
+        let chat = |db: &Connection, id: i64| {
+            db.query_row(
+                "SELECT title, is_member FROM telegram_chats WHERE chat_id=?",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(chat(&db, -100), ("Группа без расписания".into(), true));
+        let mut removed = update.clone();
+        removed["update_id"] = 91.into();
+        removed["my_chat_member"]["new_chat_member"]["status"] = "kicked".into();
+        engine.handle(&mut db, &removed, &context).unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        engine.handle(&mut db, &update, &context).unwrap();
+        assert_eq!(chat(&db, -100), ("Группа без расписания".into(), false));
+        let migration = serde_json::json!({"update_id":92,"message":{
+            "chat":{"id":-200,"type":"supergroup","title":"Новое название"},
+            "migrate_from_chat_id":-100
+        }});
+        engine.handle(&mut db, &migration, &context).unwrap();
+        assert!(!chat(&db, -100).1);
+        assert_eq!(chat(&db, -200), ("Новое название".into(), true));
     }
 }
 
