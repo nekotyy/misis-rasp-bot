@@ -219,22 +219,27 @@ pub(super) fn inline_answer(
             .collect::<Vec<_>>()
             .join(" ");
         let link = if target.url.starts_with("https://") || target.url.starts_with("http://") {
-            format!("\n\nСайт МИСИС\n{}", target.url)
+            "На сайте расписания ОПК СТИ НИТУ МИСИС"
         } else {
-            String::new()
+            ""
         };
-        let Some(limit) = 4093usize.checked_sub(link.chars().count()) else {
-            continue;
-        };
-        if limit == 0 {
-            continue;
-        }
+        let limit = 4093 - link.chars().count() - 2;
         let mut parts = crate::notification::split_text(&preview, limit).into_iter();
         let mut text = parts.next().unwrap_or_default();
         if parts.next().is_some() {
             text.push_str("...");
         }
-        text.push_str(&link);
+        let mut entities = Vec::new();
+        if !link.is_empty() {
+            text.push_str("\n\n");
+            let offset = text.encode_utf16().count();
+            let length = link.encode_utf16().count();
+            text.push_str(link);
+            entities.push(json!({"type": "spoiler", "offset": offset, "length": length}));
+            entities.push(
+                json!({"type": "text_link", "offset": offset, "length": length, "url": target.url}),
+            );
+        }
         let kind = match target.kind.as_str() {
             "group" => "Группа",
             "teacher" => "Преподаватель",
@@ -247,6 +252,7 @@ pub(super) fn inline_answer(
             "description": description.chars().take(120).collect::<String>(),
             "input_message_content": {
                 "message_text": text,
+                "entities": entities,
                 "link_preview_options": {"is_disabled": true}
             }
         }));

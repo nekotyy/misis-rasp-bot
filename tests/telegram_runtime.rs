@@ -151,13 +151,30 @@ async fn inline_search_returns_public_schedules_without_registering_the_sender()
             .unwrap()
             .to_owned()
     };
-    assert!(message(1).ends_with("https://college.example/rasp/1"));
+    let check_link = |id, url: &str| {
+        let content = &answer(id)["results"][0]["input_message_content"];
+        let text = content["message_text"].as_str().unwrap();
+        let caption = "На сайте расписания ОПК СТИ НИТУ МИСИС";
+        assert!(text.ends_with(caption));
+        assert!(!text.contains(url));
+        assert_eq!(content["link_preview_options"]["is_disabled"], true);
+        let offset = text.strip_suffix(caption).unwrap().encode_utf16().count();
+        let length = caption.encode_utf16().count();
+        assert_eq!(
+            content["entities"],
+            json!([
+                {"type":"spoiler","offset":offset,"length":length},
+                {"type":"text_link","offset":offset,"length":length,"url":url}
+            ])
+        );
+    };
+    check_link(1, "https://college.example/rasp/1");
     assert!(message(3).contains("Физика"));
     assert!(message(7).contains("Математика"));
     assert!(message(7).contains("ИСП-25-3"));
-    assert!(message(7).ends_with("/raspprep/918"));
+    check_link(7, &format!("{origin}/raspprep/918"));
     assert!(message(8).contains("1 января 2099 года пар нет"));
-    assert!(message(8).ends_with("/raspAud/398"));
+    check_link(8, &format!("{origin}/raspAud/398"));
     pages.join().unwrap();
     assert!(
         groups["results"][0]["input_message_content"]["message_text"]
@@ -165,14 +182,12 @@ async fn inline_search_returns_public_schedules_without_registering_the_sender()
             .unwrap()
             .contains("Физика")
     );
-    assert!(
-        groups["results"][1]["input_message_content"]["message_text"]
-            .as_str()
-            .unwrap()
-            .contains("https://college.example/rasp/2")
+    assert_eq!(
+        groups["results"][1]["input_message_content"]["entities"][1]["url"],
+        "https://college.example/rasp/2"
     );
     assert!(answer(2).to_string().contains("Физика"));
-    assert!(message(3).ends_with("http://127.0.0.1:1/room/101"));
+    check_link(3, "http://127.0.0.1:1/room/101");
     for id in [4, 5] {
         assert_eq!(answer(id)["results"], json!([]));
         assert!(answer(id)["button"]["start_parameter"].is_string());
