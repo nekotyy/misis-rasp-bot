@@ -254,7 +254,7 @@ pub(super) fn inline_answer(
     let mut payload = json!({"inline_query_id": id, "results": results, "cache_time": 15});
     if results.is_empty() {
         let label = if query.chars().count() < 2 {
-            "Введите группу, фамилию или кабинет"
+            "Введите группу (ИСП-25-1), фамилию или кабинет"
         } else {
             "Ничего не найдено. Открыть бота"
         };

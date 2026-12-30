@@ -1,7 +1,7 @@
 use crate::{format, subgroups, subscription, UserRecord};
 use serde_json::{json, Value};
 
-pub const GROUP_PROMPT:&str="<b>Укажи свою группу</b>\n\nНапиши группу в таком же формате, как и на сайте.\nНапример: <b>ИСП-25-1</b> или <b>МТО-25</b>\n\nРегистр не важен.";
+pub const GROUP_PROMPT: &str = "<b>Укажи свою группу</b>\n\nНапиши название группы как на сайте, например <b>ИСП-25-1</b>.\n\nРегистр не важен.";
 const NO_SCHEDULE_SUBSCRIPTION: &str = "У тебя ещё нет подписки на расписание.\n\nНапиши название учебной группы, например <b>ИСП-25-1</b>.";
 pub const GROUP_START:&str="Бот добавлен в группу.\n\nДля настройки уведомлений используй:\n/group_setup\nили\n/group_set ИСП-25-1\n\nТекущий статус: /group_status";
 pub fn start_keyboard(user: Option<&UserRecord>) -> Value {
@@ -819,7 +819,13 @@ pub fn route_stateful_in_transaction(
             (screen.text, Some(screen.keyboard), "Кабинет отвязан")
         } else {
             crate::database::clear_user_subscription_in_transaction(tx, "telegram", id)?;
-            ("<b>Укажи свою группу</b>\n\nНапиши её как на сайте: например, ИСП-25-1 или ТЭ/ПТ-26д.\nНапример: <b>ИСП-25-1</b>\n\nРегистр не важен.\n\nТы отписался от своей группы. Выбери новую, когда захочешь.".into(),None,"Группа сброшена")
+            (
+                format!(
+                    "{GROUP_PROMPT}\n\nТы отписался от своей группы. Выбери новую, когда захочешь."
+                ),
+                None,
+                "Группа сброшена",
+            )
         };
         let mut payload =
             json!({"chat_id":chat,"message_id":message_id,"text":text,"parse_mode":"HTML"});
