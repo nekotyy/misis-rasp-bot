@@ -11,7 +11,7 @@
 
 ---
 
-[![Версия в Cargo.toml](https://img.shields.io/badge/Version-1.9.2-235AD6?style=flat-square&labelColor=202B44&logoColor=white)](Cargo.toml)
+[![Версия в Cargo.toml](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fnekotyy%2Fmisis-rasp-bot%2Fmain%2FCargo.toml&query=%24.package.version&label=Version&style=flat-square&color=235AD6&labelColor=202B44)](Cargo.toml)
 [![CI](https://img.shields.io/github/actions/workflow/status/nekotyy/misis-rasp-bot/ci-cd.yml?branch=main&label=CI&logo=githubactions&logoColor=white&style=flat-square&labelColor=202B44)](https://github.com/nekotyy/misis-rasp-bot/actions/workflows/ci-cd.yml)
 [![License](https://img.shields.io/badge/License-MIT-405471?style=flat-square&labelColor=202B44)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/nekotyy/misis-rasp-bot?style=flat-square&labelColor=202B44&color=9C661A&logo=github&logoColor=white)](https://github.com/nekotyy/misis-rasp-bot/stargazers)
@@ -401,6 +401,10 @@ Telegram и VK передают события через long poll. Бот за
 
 Два обработчика на каждую платформу отправляют сообщения в разные чаты параллельно. Внутри одного чата очередь сохраняет порядок. Идентификатор доставки защищает от повторного добавления той же задачи.
 
+Для одного экземпляра бота достаточно очереди SQLite. Запись об изменении расписания и задания на отправку сохраняются в одной транзакции. После перезапуска обработчик может забрать незавершённое задание, когда истечёт срок его аренды. Если платформа приняла сообщение, а процесс остановился до сохранения результата, повторная отправка возможна.
+
+При переходе на несколько серверов стоит оценить возраст старейших задач в очереди и задержку доставки. Внешний брокер поможет распределить нагрузку между серверами. Для сохранения порядка по чатам и защиты от дублей потребуется согласовать обработку с базой.
+
 При сетевой ошибке бот повторяет отправку через 10, 30, 60 и затем 300 секунд. Если Telegram указал время ожидания, бот учитывает его. Для каждой задачи действует срок доставки и предел в десять попыток.
 
 ### Проверка очереди
@@ -561,12 +565,15 @@ docker compose restart bot
 
 ## Проверки и CI
 
-GitHub Actions запускает [проверки Rust](.github/workflows/ci-cd.yml) при отправке изменений и открытии pull request в `main` и `development`. Для локального запуска установите компоненты `rustfmt` и `clippy` и подготовьте `.env` из образца.
+GitHub Actions запускает [проверки](.github/workflows/ci-cd.yml) при отправке изменений и открытии pull request в `main` и `development`. CI проверяет Rust, собирает Mini App и запускает контейнер с временной базой. Бейдж версии читает поле `package.version` из `Cargo.toml` в `main`. После обновления версии может потребоваться время на обновление кеша.
+
+Для локального запуска установите компоненты `rustfmt` и `clippy` и подготовьте `.env` из образца.
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
+cargo test --locked --doc
 docker compose config --quiet
 ```
 

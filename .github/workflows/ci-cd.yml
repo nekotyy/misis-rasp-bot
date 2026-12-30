@@ -24,7 +24,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -38,10 +40,82 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked --all-targets
+        run: |
+          cargo test --locked --all-targets
+          cargo test --locked --doc
+
+      - name: Check README version badge
+        run: |
+          python3 - <<'PY'
+          import re
+          import tomllib
+          from pathlib import Path
+          from urllib.parse import parse_qs, urlsplit
+
+          readme = Path("README.md").read_text(encoding="utf-8")
+          badge, = re.findall(r'!\[Версия в Cargo.toml\]\(([^)]+)\)', readme)
+          url = urlsplit(badge)
+          assert url.hostname == "img.shields.io" and url.path == "/badge/dynamic/toml"
+          params = parse_qs(url.query)
+          assert params["url"] == ["https://raw.githubusercontent.com/nekotyy/misis-rasp-bot/main/Cargo.toml"]
+          assert params["query"] == ["$.package.version"]
+          version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+          assert version
+          print(f"Cargo version {version}")
+          PY
 
       - name: Prepare CI env file
         run: cp .env.example .env
 
       - name: Docker compose config
-        run: docker compose config
+        run: docker compose config --quiet
+
+  miniapp:
+    name: Mini App
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: miniapp_frontend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: miniapp_frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  container:
+    name: Docker startup and health checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build production image
+        run: docker build --tag misis-ci .
+      - name: Check startup with an empty volume and no bot tokens
+        shell: bash
+        run: |
+          docker run -d --name misis-smoke --user 0:0 --tmpfs /app/runtime \
+            -e RAILWAY_VOLUME_MOUNT_PATH=/app/runtime -e RAILWAY_PUBLIC_DOMAIN=localhost \
+            -e SCHEDULE_URL=http://127.0.0.1:1/rasp/600 -e UNIVERSITY_SCHEDULE_URL=http://127.0.0.1:1 \
+            -p 127.0.0.1:8000:8000 -p 127.0.0.1:8081:8081 misis-ci
+          curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --max-time 5 \
+            http://127.0.0.1:8000/health | jq -e '.status == "ok"'
+          docker exec misis-smoke test -s /app/runtime/bot.db
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/health)" = 503
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/api/miniapp/v1/groups)" = 404
+      - name: Show logs on failure
+        if: failure()
+        run: docker logs misis-smoke
+      - name: Remove test container
+        if: always()
+        run: docker rm -f misis-smoke
