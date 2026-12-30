@@ -37,6 +37,98 @@ fn ack(id: &str) -> BotAction {
 const GROUP_SEARCH_PROMPT: &str =
     "Ответь на это сообщение названием группы, фамилией преподавателя или номером аудитории.";
 
+pub(crate) fn inline_answer(
+    db: &Connection,
+    context: &crate::telegram_engine::EngineContext<'_>,
+    id: &str,
+    query: &str,
+) -> Result<BotAction, Box<dyn std::error::Error>> {
+    let query = query.trim();
+    let groups = context.groups.prefix_matches(query);
+    let targets = if query.chars().count() < 2 {
+        Vec::new()
+    } else if groups.is_empty() {
+        context
+            .search
+            .find_all_with_snapshots(query, context.groups, context.group_snapshots)
+    } else {
+        groups
+            .into_iter()
+            .map(|group| SearchTarget {
+                kind: "group".into(),
+                title: group.group_name.clone(),
+                url: group.url.clone(),
+            })
+            .collect()
+    };
+
+    let today = context.now.date().to_string();
+    let mut results = Vec::new();
+    let mut teacher_groups = None;
+    for target in targets.into_iter().take(8) {
+        let snapshot =
+            crate::search_preview::cached(db, &target, context.now, &mut teacher_groups)?;
+        let (text, description) = match snapshot {
+            Some(snapshot) if snapshot.days.iter().any(|day| day.date_iso >= today) => {
+                let preview = crate::format::format_search_snapshot(
+                    &target.title,
+                    &snapshot,
+                    context.now.date(),
+                    false,
+                );
+                let description = preview
+                    .lines()
+                    .skip(2)
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut parts = crate::notification::split_text(&preview, 4093).into_iter();
+                let mut text = parts.next().unwrap_or_default();
+                if parts.next().is_some() {
+                    text.push_str("...");
+                }
+                (text, description)
+            }
+            _ if target.url.starts_with("https://") || target.url.starts_with("http://") => (
+                format!("Расписание для {}\n{}", target.title, target.url),
+                "Ссылка на расписание МИСИС".to_owned(),
+            ),
+            _ => continue,
+        };
+        if text.chars().count() > 4096 {
+            continue;
+        }
+        let kind = match target.kind.as_str() {
+            "group" => "Группа",
+            "teacher" => "Преподаватель",
+            _ => "Аудитория",
+        };
+        results.push(json!({
+            "type": "article",
+            "id": results.len().to_string(),
+            "title": format!("{kind} {}", target.title),
+            "description": description.chars().take(120).collect::<String>(),
+            "input_message_content": {
+                "message_text": text,
+                "link_preview_options": {"is_disabled": true}
+            }
+        }));
+    }
+    let mut payload = json!({"inline_query_id": id, "results": results, "cache_time": 15});
+    if results.is_empty() {
+        let label = if query.chars().count() < 2 {
+            "Введите группу, фамилию или кабинет"
+        } else {
+            "Ничего не найдено. Открыть бота"
+        };
+        payload["button"] = json!({"text": label, "start_parameter": "search"});
+    }
+    Ok(BotAction {
+        method: "answerInlineQuery".into(),
+        payload,
+    })
+}
+
 fn prompt(chat: i64) -> BotAction {
     if chat < 0 {
         return message(chat, GROUP_SEARCH_PROMPT, None);

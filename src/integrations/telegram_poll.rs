@@ -15,7 +15,10 @@ impl TelegramLongPoll {
         &self,
         api: &crate::notification::ApiTransport,
     ) -> Result<Vec<Value>, crate::notification::DeliveryFailure> {
-        let mut args = json!({"timeout":self.timeout,"allowed_updates":["message","callback_query","my_chat_member","pre_checkout_query"]});
+        let mut args = json!({
+            "timeout": self.timeout,
+            "allowed_updates": ["message", "callback_query", "inline_query", "my_chat_member", "pre_checkout_query"]
+        });
         if let Some(offset) = self.next_offset {
             args["offset"] = json!(offset);
         }

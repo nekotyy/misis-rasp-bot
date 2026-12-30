@@ -94,6 +94,18 @@ impl TelegramEngine {
             tx.commit()?;
             return Ok(HandleOutcome::Handled);
         }
+        if let Some(query) = update.get("inline_query") {
+            let Some(id) = query.get("id").and_then(Value::as_str) else {
+                return Ok(HandleOutcome::Unsupported);
+            };
+            let text = query
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let answer = crate::telegram_search::inline_answer(&tx, context, id, text)?;
+            commit_actions(tx, update_id, &[answer], context.timestamp)?;
+            return Ok(HandleOutcome::Handled);
+        }
         let now = context.now.format("%Y-%m-%dT%H:%M:%S").to_string();
         let migrated = crate::telegram_group::record_chat(&tx, update, &now)?;
         if let Some(actions) =
@@ -107,12 +119,7 @@ impl TelegramEngine {
                     crate::database::restore_auto_disabled_chat(&tx, "telegram", chat)?;
                 }
             }
-            enqueue_actions_in_transaction(&tx, update_id, &actions, context.timestamp)?;
-            tx.execute(
-                "INSERT INTO telegram_processed_updates(update_id,processed_at) VALUES (?,?)",
-                rusqlite::params![update_id, context.timestamp],
-            )?;
-            tx.commit()?;
+            commit_actions(tx, update_id, &actions, context.timestamp)?;
             return Ok(HandleOutcome::Handled);
         }
         let reset_user = reset_user_id(update);
@@ -371,12 +378,7 @@ impl TelegramEngine {
                 actions
             }
         };
-        enqueue_actions_in_transaction(&tx, update_id, &actions, context.timestamp)?;
-        tx.execute(
-            "INSERT INTO telegram_processed_updates(update_id,processed_at) VALUES (?,?)",
-            rusqlite::params![update_id, context.timestamp],
-        )?;
-        tx.commit()?;
+        commit_actions(tx, update_id, &actions, context.timestamp)?;
         self.selection = selection;
         if let Some(search) = search {
             self.search = search;
@@ -402,6 +404,20 @@ impl TelegramEngine {
         Ok(HandleOutcome::Handled)
     }
 }
+fn commit_actions(
+    tx: rusqlite::Transaction<'_>,
+    update_id: i64,
+    actions: &[BotAction],
+    timestamp: f64,
+) -> rusqlite::Result<()> {
+    enqueue_actions_in_transaction(&tx, update_id, actions, timestamp)?;
+    tx.execute(
+        "INSERT INTO telegram_processed_updates(update_id,processed_at) VALUES (?,?)",
+        rusqlite::params![update_id, timestamp],
+    )?;
+    tx.commit()
+}
+
 pub fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS telegram_processed_updates(
@@ -444,7 +460,10 @@ pub fn enqueue_actions_in_transaction(
             })
             .unwrap_or_else(|| format!("{}:{id}", action.method));
         let metadata = serde_json::json!({"campaign_type":"interactive"});
-        let ttl = if action.method == "answerCallbackQuery" {
+        let ttl = if matches!(
+            action.method.as_str(),
+            "answerCallbackQuery" | "answerInlineQuery"
+        ) {
             8.0
         } else {
             86400.0

@@ -45,6 +45,23 @@ impl GroupCatalog {
             .or_else(|| self.compact.get(&compact(name)))
             .map(|i| &self.groups[*i])
     }
+    pub(crate) fn prefix_matches(&self, query: &str) -> Vec<&GroupInfo> {
+        if let Some(group) = self.find(query) {
+            return vec![group];
+        }
+        let prefix = compact(query);
+        if prefix.chars().count() < 2 {
+            return Vec::new();
+        }
+        let mut matches: Vec<_> = self
+            .compact
+            .iter()
+            .filter(|(name, _)| name.starts_with(&prefix))
+            .map(|(_, &index)| &self.groups[index])
+            .collect();
+        matches.sort_by_key(|group| &group.group_name);
+        matches
+    }
     pub fn by_id(&self, id: i64) -> Option<&GroupInfo> {
         self.ids.get(&id).map(|i| &self.groups[*i])
     }

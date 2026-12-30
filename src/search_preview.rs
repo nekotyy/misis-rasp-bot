@@ -1,36 +1,48 @@
 use crate::{parser::ScheduleParser, search::SearchTarget, ScheduleSnapshot};
 use rusqlite::Connection;
 
-pub async fn resolve(
+pub(crate) fn cached(
     db: &Connection,
-    parser: &ScheduleParser,
     target: &SearchTarget,
     now: chrono::NaiveDateTime,
-) -> Result<ScheduleSnapshot, Box<dyn std::error::Error>> {
-    if target.kind == "teacher" {
-        if crate::sources::university_kind(&target.url) == Some("teacher") {
-            return Ok(parser.parse_from_url(&target.url, now).await?.0);
+    teacher_groups: &mut Option<Vec<crate::database::StoredSnapshot>>,
+) -> Result<Option<ScheduleSnapshot>, Box<dyn std::error::Error>> {
+    if target.kind == "teacher" && crate::sources::university_kind(&target.url) != Some("teacher") {
+        if teacher_groups.is_none() {
+            *teacher_groups = Some(crate::database::latest_group_snapshots(db, "current")?);
         }
-        let groups = crate::database::latest_group_snapshots(db, "current")?;
-        return Ok(crate::search::teacher_snapshot(
+        return Ok(Some(crate::search::teacher_snapshot(
             &target.title,
-            &groups,
+            teacher_groups.as_deref().unwrap_or_default(),
             !target.url.is_empty(),
             &now.format("%Y-%m-%dT%H:%M:%S").to_string(),
-        ));
+        )));
     }
     let stored = match target.kind.as_str() {
         "group" => match crate::sources::schedule_numeric_id(&target.url) {
             Some(id) => crate::database::latest_snapshot(db, "current", Some(id), None)?,
             None => None,
         },
-        "audience" => {
-            let key = crate::sources::source_key_from_url("audience", &target.url);
+        "audience" | "teacher" => {
+            let key = crate::sources::source_key_from_url(&target.kind, &target.url);
             crate::database::latest_snapshot(db, "current", None, Some(&key))?
         }
         _ => return Err("Неизвестный тип расписания".into()),
     }
     .map(|row| row.content);
+    Ok(stored)
+}
+
+pub async fn resolve(
+    db: &Connection,
+    parser: &ScheduleParser,
+    target: &SearchTarget,
+    now: chrono::NaiveDateTime,
+) -> Result<ScheduleSnapshot, Box<dyn std::error::Error>> {
+    if target.kind == "teacher" && crate::sources::university_kind(&target.url) == Some("teacher") {
+        return Ok(parser.parse_from_url(&target.url, now).await?.0);
+    }
+    let stored = cached(db, target, now, &mut None)?;
     if let Some(snapshot) = stored.as_ref() {
         if crate::sources::university_kind(&target.url).is_none()
             || snapshot

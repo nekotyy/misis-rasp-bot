@@ -10,6 +10,111 @@ use std::io::{Read, Write};
 use tokio::sync::Mutex;
 
 #[tokio::test]
+async fn inline_search_returns_public_schedules_without_registering_the_sender() {
+    use misis_rasp_core::{group_catalog, outbox};
+    use serde_json::{json, Value};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server =
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 8192];
+            let size = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..size]);
+            assert!(request.contains("\"inline_query\""));
+            let updates = ["иcп 25", "Иванов", "101", "", "несуществующая группа", "ИСП-25-3"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, query)| json!({
+                "update_id": index + 1,
+                "inline_query": {"id":index.to_string(),"from":{"id":42},"query":query,"offset":""}
+            }))
+            .collect::<Vec<_>>();
+            let body = json!({"ok":true,"result":updates}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+    let base = format!("http://{addr}");
+    let api = ApiTransport::new(&base, &base, "fake".into(), "".into(), "5.131").unwrap();
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    database::initialize(&mut conn).unwrap();
+    let groups = [1, 2, 3, 4, 5].map(|id| group_catalog::GroupInfo {
+        department_id: 1,
+        department_code: "ИСП".into(),
+        department_name: "Отделение".into(),
+        group_name: format!("ИСП-25-{id}"),
+        schedule_id: Some(id),
+        url: format!("https://college.example/rasp/{id}"),
+    });
+    group_catalog::save_groups(&mut conn, &groups, "now").unwrap();
+    let snapshot = json!({"group_name":"ИСП-25-1","fetched_at":"2026-11-08T12:00:00",
+        "days":[{"date_iso":"2099-01-01","lessons":[{"number":1,"subject":"Физика","teacher":"Иванов","classroom":"101"}]}]});
+    conn.execute("INSERT INTO schedule_snapshots(snapshot_type,source_type,source_key,group_name,schedule_id,snapshot_hash,content_json,fetched_at,created_at) VALUES ('current','group','group:1','ИСП-25-1',1,'h',?,'now','now')", [snapshot.to_string()]).unwrap();
+    misis_rasp_core::search::save_targets(
+        &mut conn,
+        "audience",
+        &[("101".into(), "https://college.example/room/101".into())],
+        "now",
+    )
+    .unwrap();
+    let db = Mutex::new(conn);
+    let settings = Settings::from_map(&Default::default()).unwrap();
+    let mut poll = TelegramLongPoll::new(25);
+    let mut engine = TelegramEngine::default();
+    let result =
+        telegram_runtime::poll_once(&mut poll, &api, &mut engine, &db, &settings, None).await;
+    server.join().unwrap();
+    assert!(matches!(result, Ok(PollOutcome::Processed(6))));
+    assert_eq!(poll.next_offset(), Some(7));
+    let db = db.lock().await;
+    assert!(database::get_user(&db, "telegram", 42).unwrap().is_none());
+    let answer = |id| {
+        let row = outbox::get(&db, &format!("telegram-update:{id}:0"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.method, "answerInlineQuery");
+        assert_eq!(row.expires_at - row.created_at, 8.0);
+        serde_json::from_str::<Value>(&row.payload_json).unwrap()
+    };
+    let groups = answer(1);
+    assert_eq!(groups["inline_query_id"], "0");
+    let results = groups["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    for (index, item) in results.iter().enumerate() {
+        assert_eq!(item["title"], format!("Группа ИСП-25-{}", index + 1));
+    }
+    let exact = answer(6);
+    assert_eq!(exact["results"].as_array().unwrap().len(), 1);
+    assert_eq!(exact["results"][0]["title"], "Группа ИСП-25-3");
+    assert_eq!(groups["results"][0]["type"], "article");
+    assert!(
+        groups["results"][0]["input_message_content"]["message_text"]
+            .as_str()
+            .unwrap()
+            .contains("Физика")
+    );
+    assert!(
+        groups["results"][1]["input_message_content"]["message_text"]
+            .as_str()
+            .unwrap()
+            .contains("https://college.example/rasp/2")
+    );
+    assert!(answer(2).to_string().contains("Физика"));
+    assert!(answer(3)
+        .to_string()
+        .contains("https://college.example/room/101"));
+    for id in [4, 5] {
+        assert_eq!(answer(id)["results"], json!([]));
+        assert!(answer(id)["button"]["start_parameter"].is_string());
+    }
+}
+
+#[tokio::test]
 async fn network_wait_does_not_hold_database_and_event_is_saved_before_ack() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
