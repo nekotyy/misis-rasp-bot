@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -119,7 +119,7 @@ pub fn create_router(state: AppState) -> Router {
 // ----------------- Handlers -----------------
 
 async fn health_check() -> impl IntoResponse {
-    Json(json!({"status": "ok", "version": "1.0.0"}))
+    Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}))
 }
 
 #[derive(Deserialize)]
@@ -387,32 +387,49 @@ async fn patch_preferences(
     Json(json!({"status": "ok"})).into_response()
 }
 
-async fn list_groups(State(state): State<AppState>) -> Response {
+#[derive(Deserialize)]
+struct GroupQuery {
+    #[serde(default)]
+    query: String,
+}
+
+async fn list_groups(State(state): State<AppState>, Query(params): Query<GroupQuery>) -> Response {
     let db = state.db.lock().await;
-    let mut stmt = match db
-        .prepare("SELECT group_name, schedule_id FROM group_catalog ORDER BY group_name ASC")
-    {
-        Ok(s) => s,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response(),
-    };
+    let query = crate::subscription::normalize_group(&params.query);
+    let mut stmt =
+        match db.prepare("SELECT group_name, schedule_id FROM groups ORDER BY group_name ASC") {
+            Ok(s) => s,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response(),
+        };
 
-    let rows = stmt.query_map([], |r| {
-        Ok(json!({
-            "group_name": r.get::<_, String>(0)?,
-            "schedule_id": r.get::<_, Option<i64>>(1)?,
-        }))
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
     });
-
-    let groups: Vec<Value> = rows
-        .ok()
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default();
+    let Ok(rows) = rows else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
+    };
+    let mut groups = Vec::new();
+    for row in rows {
+        let Ok((name, id)) = row else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
+        };
+        if query.is_empty() || crate::subscription::normalize_group(&name).contains(&query) {
+            let group = crate::subscription::group_subscription(&name, id);
+            groups.push(json!({
+                "group_name": name,
+                "schedule_id": id,
+                "source_key": group.subscription_key,
+            }));
+        }
+    }
     Json(groups).into_response()
 }
 
 #[derive(Deserialize)]
 pub struct AddSubscriptionPayload {
+    #[serde(default)]
     pub subscription_type: String,
+    #[serde(default)]
     pub subscription_key: String,
     pub subscription_title: Option<String>,
     pub subscription_url: Option<String>,
@@ -442,6 +459,27 @@ async fn post_subscription(
 
     let (account_id, _, _) = auth;
 
+    let mut payload = payload;
+    if payload.subscription_type.is_empty() || payload.subscription_key.is_empty() {
+        let Some(name) = payload
+            .group_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return (StatusCode::BAD_REQUEST, "Missing group name").into_response();
+        };
+        if !matches!(payload.subscription_type.as_str(), "" | "group") {
+            return (StatusCode::BAD_REQUEST, "Missing subscription key").into_response();
+        }
+        let group = crate::subscription::group_subscription(name, payload.schedule_id);
+        if !payload.subscription_key.is_empty()
+            && payload.subscription_key != group.subscription_key
+        {
+            return (StatusCode::BAD_REQUEST, "Group key mismatch").into_response();
+        }
+        payload.subscription_type = group.subscription_type;
+        payload.subscription_key = group.subscription_key;
+    }
     let sub = AccountSubscription {
         subscription_type: &payload.subscription_type,
         key: &payload.subscription_key,
@@ -1424,6 +1462,83 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn miniapp_searches_and_subscribes_using_the_bot_catalog() {
+        let state = test_app_state();
+        state
+            .db
+            .lock()
+            .await
+            .execute(
+                "INSERT INTO groups(group_name, schedule_id, updated_at) VALUES
+             ('ТЭОР-26-1', 631, 'now'), ('ИСП-25-1', 123, 'now')",
+                [],
+            )
+            .unwrap();
+        let app = create_router(state.clone());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/miniapp/v1/groups?query=%D1%82%D1%8D%D0%BE%D1%80")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let groups: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            groups,
+            json!([{"group_name": "ТЭОР-26-1", "schedule_id": 631, "source_key": "group:631"}])
+        );
+
+        let now = chrono::Utc::now();
+        let token = {
+            let mut db = state.db.lock().await;
+            let tx = db.transaction().unwrap();
+            let account =
+                get_or_create_account(&tx, "telegram", 42, None, None, &now.to_rfc3339()).unwrap();
+            tx.commit().unwrap();
+            create_session(&db, &account, "telegram", 42, 3600, now).unwrap()
+        };
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/miniapp/v1/me/subscriptions")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({
+                            "group_name": groups[0]["group_name"],
+                            "schedule_id": groups[0]["schedule_id"],
+                            "subscription_key": groups[0]["source_key"],
+                            "is_primary": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let db = state.db.lock().await;
+        let key: String = db.query_row(
+            "SELECT subscription_key FROM account_subscriptions WHERE is_primary=1 AND subscription_type='group'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(key, "group:631");
     }
 
     #[tokio::test]

@@ -195,10 +195,11 @@ impl VkLongPoll {
         result.checkpoint_path = Some(path);
         Ok(result)
     }
-    pub fn acknowledge(&self, ts: &str) -> std::io::Result<()> {
+    pub fn acknowledge(&mut self, ts: &str) -> std::io::Result<()> {
         if let Some(path) = &self.checkpoint_path {
             save_checkpoint(path, self.group_id, ts)?;
         }
+        self.last_ts = Some(ts.to_owned());
         Ok(())
     }
     async fn refresh(
@@ -227,17 +228,12 @@ impl VkLongPoll {
             .get("ts")
             .and_then(value_text)
             .ok_or(crate::notification::DeliveryFailure::InvalidResponse)?;
+        if !keep_ts || self.last_ts.is_none() {
+            self.acknowledge(&ts)
+                .map_err(|_| crate::notification::DeliveryFailure::InvalidResponse)?;
+        }
         self.server = Some(server);
         self.key = Some(key);
-        let first = self.last_ts.is_none();
-        if !keep_ts || first {
-            self.last_ts = Some(ts);
-        }
-        if first {
-            if let Some(ts) = &self.last_ts {
-                let _ = self.acknowledge(ts);
-            }
-        }
         Ok(())
     }
     pub async fn poll_once(
@@ -289,10 +285,12 @@ impl VkLongPoll {
         if let Some(failed) = event.get("failed").and_then(Value::as_i64) {
             return match failed {
                 1 => {
-                    self.last_ts = event
+                    let ts = event
                         .get("ts")
                         .and_then(value_text)
-                        .or_else(|| self.last_ts.clone());
+                        .ok_or(crate::notification::DeliveryFailure::InvalidResponse)?;
+                    self.acknowledge(&ts)
+                        .map_err(|_| crate::notification::DeliveryFailure::InvalidResponse)?;
                     Ok(PollResult::HistoryLost)
                 }
                 2 => {
@@ -319,8 +317,7 @@ impl VkLongPoll {
             .get("updates")
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default();
-        self.last_ts = Some(ts.clone());
+            .ok_or(crate::notification::DeliveryFailure::InvalidResponse)?;
         Ok(PollResult::Batch { ts, updates })
     }
 }

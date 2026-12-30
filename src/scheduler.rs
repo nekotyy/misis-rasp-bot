@@ -103,22 +103,13 @@ impl Scheduler {
                 schedule_id: source_row.schedule_id,
             };
 
-            let fetched = match (
-                source_row.source_type.as_str(),
-                source_row.schedule_id,
-                source_row.source_url.is_empty(),
-            ) {
-                ("group", Some(id), _) => self.parser.parse(id, now_dt).await.ok(),
-                ("group" | "teacher", _, false) => self
-                    .parser
-                    .parse_from_url(&source_row.source_url, now_dt)
-                    .await
-                    .ok(),
-                _ => continue,
-            };
-            let Some((snapshot, hash)) = fetched else {
-                report.failed += 1;
-                continue;
+            let (snapshot, hash) = match self.fetch_source(&sync_source, now_dt).await {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => continue,
+                Err(_) => {
+                    report.failed += 1;
+                    continue;
+                }
             };
 
             let outcome = apply_and_enqueue(
@@ -141,6 +132,32 @@ impl Scheduler {
         }
 
         Ok(Some(report))
+    }
+
+    async fn fetch_source(
+        &self,
+        source: &SyncSource<'_>,
+        now: chrono::NaiveDateTime,
+    ) -> Result<Option<(crate::ScheduleSnapshot, String)>, String> {
+        let fetched = match (source.source_type, source.schedule_id) {
+            ("group", Some(id)) => self.parser.parse(id, now).await,
+            ("group" | "teacher" | "audience", _) if !source.source_url.is_empty() => {
+                let url = url::Url::parse(source.source_url).map_err(|error| error.to_string())?;
+                let trusted = [
+                    &self.settings.schedule_url,
+                    &self.settings.university_schedule_url,
+                ]
+                .iter()
+                .filter_map(|base| url::Url::parse(base).ok())
+                .any(|base| base.origin() == url.origin());
+                if !trusted {
+                    return Err("Источник расписания вне настроенных сайтов".into());
+                }
+                self.parser.parse_from_url(source.source_url, now).await
+            }
+            _ => return Ok(None),
+        };
+        fetched.map(Some).map_err(|error| error.to_string())
     }
 
     /// Ежедневное сохранение базового снимка `daily_baseline`
@@ -205,33 +222,7 @@ impl Scheduler {
                 schedule_id: source_row.schedule_id,
             };
 
-            let fetched = match source_row.source_type.as_str() {
-                "group" => {
-                    if let Some(id) = source_row.schedule_id {
-                        self.parser.parse(id, now_dt).await.ok()
-                    } else if !source_row.source_url.is_empty() {
-                        self.parser
-                            .parse_from_url(&source_row.source_url, now_dt)
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    }
-                }
-                "teacher" => {
-                    if !source_row.source_url.is_empty() {
-                        self.parser
-                            .parse_from_url(&source_row.source_url, now_dt)
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
-            let Some((snapshot, hash)) = fetched else {
+            let Ok(Some((snapshot, hash))) = self.fetch_source(&sync_source, now_dt).await else {
                 continue;
             };
 
@@ -347,6 +338,84 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn audience_changes_reach_only_subscribed_recipients() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let room = format!("{base}/raspaud/305");
+        let changed = Arc::new(AtomicBool::new(false));
+        let site = changed.clone();
+        let router = axum::Router::new().route(
+            "/raspaud/305",
+            axum::routing::get(move || {
+                let subject = if site.load(Ordering::Relaxed) { "Физика" } else { "Математика" };
+                async move {
+                    format!("<div id='titleF'>305</div><div class='titleDate'>15 декабря</div>\
+                        <div class='rasp'><table><tr><th>Номер</th></tr>\
+                        <tr><td>1</td><td>{subject}</td><td>Иванов</td><td>305</td></tr></table></div>")
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut settings = test_settings();
+        settings.schedule_url = format!("{base}/rasp/600");
+        settings.telegram_bot_token = "test".into();
+        let transport = Arc::new(
+            ApiTransport::new(&base, &base, "test".into(), String::new(), "5.131").unwrap(),
+        );
+        let scheduler = Scheduler::new(settings, transport).unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::database::initialize(&mut db).unwrap();
+        db.execute_batch(
+            "INSERT INTO users(platform,user_id,subscription_type,subscription_key,created_at,last_seen_at)
+             VALUES ('telegram',1,'teacher','teacher:1','now','now'),
+                    ('telegram',2,'teacher','teacher:2','now','now');",
+        ).unwrap();
+        for id in [1, 2] {
+            crate::database::set_audience_subscription(
+                &mut db,
+                "telegram",
+                id,
+                "audience:305",
+                "305",
+                &room,
+                "now",
+            )
+            .unwrap();
+        }
+        crate::database::set_notifications_enabled(&mut db, "telegram", 2, false, "now").unwrap();
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        assert_eq!(
+            scheduler.save_daily_baselines(&mut db, now).await.unwrap(),
+            1
+        );
+        changed.store(true, Ordering::Relaxed);
+        let report = scheduler
+            .sync_active_sources(&mut db, now, 100.0, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.updated, 1);
+        scheduler
+            .sync_active_sources(&mut db, now, 101.0, true)
+            .await
+            .unwrap();
+        let peers: Vec<String> = db
+            .prepare("SELECT peer_key FROM delivery_outbox")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(peers, ["1"]);
         server.abort();
     }
 

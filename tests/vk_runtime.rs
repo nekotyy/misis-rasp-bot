@@ -5,12 +5,20 @@ use misis_rasp_core::{
     vk_poll::VkLongPoll,
     vk_runtime::{self, VkRuntime},
 };
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use tokio::sync::Mutex;
 
 /// Один локальный HTTP-сервер отвечает сначала на groups.getLongPollServer,
 /// затем на сам long poll. Цепочка проверяется без обращения к VK.
 fn serve(base: &str, batches: &[&str]) -> (std::thread::JoinHandle<()>, String) {
+    serve_with_positions(base, batches, &[])
+}
+
+fn serve_with_positions(
+    base: &str,
+    batches: &[&str],
+    positions: &[&str],
+) -> (std::thread::JoinHandle<()>, String) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let base = base.replace("PORT", &addr.port().to_string());
@@ -20,11 +28,15 @@ fn serve(base: &str, batches: &[&str]) -> (std::thread::JoinHandle<()>, String) 
             format!(r#"{{"ts":"{}","updates":[{updates}]}}"#, 101 + index)
         }));
     let responses: Vec<_> = responses.collect();
+    let positions: Vec<_> = positions.iter().map(|ts| ts.to_string()).collect();
     let handle = std::thread::spawn(move || {
-        for body in responses {
+        for (index, body) in responses.into_iter().enumerate() {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0; 8192];
-            let _ = stream.read(&mut buf).unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut stream).read_line(&mut request).unwrap();
+            if let Some(ts) = index.checked_sub(1).and_then(|i| positions.get(i)) {
+                assert!(request.contains(&format!("&ts={ts}&")), "{request}");
+            }
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -251,7 +263,8 @@ async fn private_schedule_search_shows_group_teacher_and_room_without_resubscrib
 
 #[tokio::test]
 async fn write_failure_keeps_checkpoint_and_redelivers_event() {
-    let (server, base) = serve("http://127.0.0.1:PORT", &[START]);
+    let (server, base) =
+        serve_with_positions("http://127.0.0.1:PORT", &[START, START], &["100", "100"]);
     let api = ApiTransport::new(&base, &base, String::new(), "fake".into(), "5.131").unwrap();
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     database::initialize(&mut conn).unwrap();
@@ -271,5 +284,19 @@ async fn write_failure_keeps_checkpoint_and_redelivers_event() {
         misis_rasp_core::vk_poll::load_checkpoint(&checkpoint, 987).unwrap(),
         Some("100".into())
     );
+    assert_eq!(runtime.poll.last_ts.as_deref(), Some("100"));
+    let mut repaired = rusqlite::Connection::open_in_memory().unwrap();
+    database::initialize(&mut repaired).unwrap();
+    *db.lock().await = repaired;
+    let result = vk_runtime::poll_once(&mut runtime, &api, &db, &settings, None)
+        .await
+        .unwrap();
+    assert_eq!(result.processed, 1);
+    assert_eq!(
+        misis_rasp_core::vk_poll::load_checkpoint(&checkpoint, 987).unwrap(),
+        Some("102".into())
+    );
+    let db = db.lock().await;
+    assert_eq!(misis_rasp_core::outbox::counts(&db).unwrap()["pending"], 1);
     server.join().unwrap();
 }
