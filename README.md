@@ -2,21 +2,27 @@
 
 # Бот расписания МИСИС в Старом Осколе
 
-[![Telegram](https://img.shields.io/badge/Telegram-%D0%9E%D1%82%D0%BA%D1%80%D1%8B%D1%82%D1%8C_%D0%B1%D0%BE%D1%82%D0%B0-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/raspnekotybot)
-[![VK](https://img.shields.io/badge/VK-%D0%9E%D1%82%D0%BA%D1%80%D1%8B%D1%82%D1%8C_%D0%B1%D0%BE%D1%82%D0%B0-4C75A3?style=for-the-badge&logo=vk&logoColor=white)](https://vk.ru/nekotyopk)
+[![Telegram](https://img.shields.io/badge/Telegram-%D0%9E%D1%82%D0%BA%D1%80%D1%8B%D1%82%D1%8C_%D0%B1%D0%BE%D1%82%D0%B0-087EBD?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/raspnekotybot)
+[![VK](https://img.shields.io/badge/VK-%D0%9E%D1%82%D0%BA%D1%80%D1%8B%D1%82%D1%8C_%D0%B1%D0%BE%D1%82%D0%B0-2667B8?style=for-the-badge&logo=vk&logoColor=white)](https://vk.ru/nekotyopk)
+
+---
 
 <img src="docs/media/banner-github.jpg" alt="Бот расписания колледжа и университета МИСИС на Rust для Telegram и ВКонтакте" width="100%">
 
-[![Версия в Cargo.toml](https://img.shields.io/badge/Cargo-1.9.2-0541F0?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
-[![CI](https://img.shields.io/github/actions/workflow/status/nekotyy/misis-rasp-bot/ci-cd.yml?branch=main&label=CI&style=for-the-badge)](https://github.com/nekotyy/misis-rasp-bot/actions/workflows/ci-cd.yml)
-[![License](https://img.shields.io/badge/license-MIT-6B7280?style=for-the-badge)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/nekotyy/misis-rasp-bot?style=for-the-badge&color=F5B400)](https://github.com/nekotyy/misis-rasp-bot/stargazers)
+---
 
-[![Rust](https://img.shields.io/badge/Rust-B7410E?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Tokio](https://img.shields.io/badge/Tokio-303540?style=for-the-badge)](https://tokio.rs/)
-[![Axum](https://img.shields.io/badge/Axum-009689?style=for-the-badge)](https://docs.rs/axum/0.7/axum/)
-[![SQLite](https://img.shields.io/badge/SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/)
+[![Версия в Cargo.toml](https://img.shields.io/badge/Version-1.9.2-235AD6?style=flat-square&labelColor=202B44&logoColor=white)](Cargo.toml)
+[![CI](https://img.shields.io/github/actions/workflow/status/nekotyy/misis-rasp-bot/ci-cd.yml?branch=main&label=CI&logo=githubactions&logoColor=white&style=flat-square&labelColor=202B44)](https://github.com/nekotyy/misis-rasp-bot/actions/workflows/ci-cd.yml)
+[![License](https://img.shields.io/badge/License-MIT-405471?style=flat-square&labelColor=202B44)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/nekotyy/misis-rasp-bot?style=flat-square&labelColor=202B44&color=9C661A&logo=github&logoColor=white)](https://github.com/nekotyy/misis-rasp-bot/stargazers)
+
+[![Rust](https://img.shields.io/badge/Rust-233C66?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Tokio](https://img.shields.io/badge/Tokio-233C66?style=flat-square)](https://tokio.rs/)
+[![Axum](https://img.shields.io/badge/Axum-233C66?style=flat-square)](https://docs.rs/axum/0.7/axum/)
+[![SQLite](https://img.shields.io/badge/SQLite-233C66?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![Docker](https://img.shields.io/badge/Docker-233C66?style=flat-square&logo=docker&logoColor=white)](https://www.docker.com/)
+
+---
 
 [Возможности](#возможности) | [Настройка чата](#расписание-для-всей-группы) | [Быстрый старт](#быстрый-старт) | [Архитектура](#архитектура) | [Развёртывание](#развёртывание-на-railway) | [Диагностика](#диагностика)
 
