@@ -108,7 +108,7 @@ jobs:
             -e RAILWAY_VOLUME_MOUNT_PATH=/app/runtime -e RAILWAY_PUBLIC_DOMAIN=localhost \
             -e SCHEDULE_URL=http://127.0.0.1:1/rasp/600 -e UNIVERSITY_SCHEDULE_URL=http://127.0.0.1:1 \
             -p 127.0.0.1:8000:8000 -p 127.0.0.1:8081:8081 misis-ci
-          curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --max-time 5 \
+          curl -fsS --retry 20 --retry-delay 1 --retry-all-errors --max-time 5 \
             http://127.0.0.1:8000/health | jq -e '.status == "ok"'
           docker exec misis-smoke test -s /app/runtime/bot.db
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/health)" = 503
