@@ -38,13 +38,16 @@ pub async fn poll_once(
             "invalid APP_TIMEZONE",
         )))
     })?;
-    let mut db = db.lock().await;
+    let connection = db.lock().await;
     let now = Utc::now();
-    let groups = GroupCatalog::new(load_groups(&db).map_err(|e| PollError::Handler(Box::new(e)))?);
-    let teachers = load_targets(&db, "teacher").map_err(|e| PollError::Handler(Box::new(e)))?;
-    let audiences = load_targets(&db, "audience").map_err(|e| PollError::Handler(Box::new(e)))?;
+    let groups =
+        GroupCatalog::new(load_groups(&connection).map_err(|e| PollError::Handler(Box::new(e)))?);
+    let teachers =
+        load_targets(&connection, "teacher").map_err(|e| PollError::Handler(Box::new(e)))?;
+    let audiences =
+        load_targets(&connection, "audience").map_err(|e| PollError::Handler(Box::new(e)))?;
     let search = SearchCatalog::new(&teachers, &audiences);
-    let snapshots: Vec<_> = database::latest_group_snapshots(&db, "current")
+    let snapshots: Vec<_> = database::latest_group_snapshots(&connection, "current")
         .map_err(PollError::Handler)?
         .into_iter()
         .map(|row| row.content)
@@ -57,7 +60,24 @@ pub async fn poll_once(
         now: now.with_timezone(&timezone).naive_local(),
         timestamp: now.timestamp() as f64,
     };
-    process_poll_updates(poll, api, engine, &mut db, &context, parser, updates).await
+    drop(connection);
+    if let Some(parser) = parser {
+        engine
+            .inline_pages
+            .refresh(parser, &context, &updates)
+            .await;
+    }
+    let mut connection = db.lock().await;
+    process_poll_updates(
+        poll,
+        api,
+        engine,
+        &mut connection,
+        &context,
+        parser,
+        updates,
+    )
+    .await
 }
 
 #[derive(Debug, PartialEq, Eq)]

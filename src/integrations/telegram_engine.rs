@@ -12,6 +12,7 @@ pub enum HandleOutcome {
 }
 #[derive(Default)]
 pub struct TelegramEngine {
+    pub(super) inline_pages: crate::telegram_search::InlinePages,
     bot_username: Option<String>,
     selection: SelectionFlow,
     search: crate::telegram_search::SearchFlow,
@@ -102,7 +103,8 @@ impl TelegramEngine {
                 .get("query")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let answer = crate::telegram_search::inline_answer(&tx, context, id, text)?;
+            let answer =
+                crate::telegram_search::inline_answer(&tx, context, id, text, &self.inline_pages)?;
             commit_actions(tx, update_id, &[answer], context.timestamp)?;
             return Ok(HandleOutcome::Handled);
         }

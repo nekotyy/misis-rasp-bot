@@ -382,6 +382,7 @@ mod university_tests {
 
 pub(crate) const SCHEDULE_USER_AGENT: &str = concat!("misis-rasp-bot/", env!("CARGO_PKG_VERSION"));
 
+#[derive(Clone)]
 pub struct ScheduleParser {
     college_base: String,
     university_base: String,

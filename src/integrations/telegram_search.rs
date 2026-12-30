@@ -37,12 +37,10 @@ fn ack(id: &str) -> BotAction {
 const GROUP_SEARCH_PROMPT: &str =
     "Ответь на это сообщение названием группы, фамилией преподавателя или номером аудитории.";
 
-pub(crate) fn inline_answer(
-    db: &Connection,
+fn inline_targets(
     context: &crate::telegram_engine::EngineContext<'_>,
-    id: &str,
     query: &str,
-) -> Result<BotAction, Box<dyn std::error::Error>> {
+) -> Vec<SearchTarget> {
     let query = query.trim();
     let groups = context.groups.prefix_matches(query);
     let targets = if query.chars().count() < 2 {
@@ -62,42 +60,181 @@ pub(crate) fn inline_answer(
             .collect()
     };
 
+    targets.into_iter().take(8).collect()
+}
+
+#[derive(Default)]
+pub(super) struct InlinePages {
+    pages: HashMap<String, (std::time::Instant, crate::ScheduleSnapshot)>,
+}
+
+impl InlinePages {
+    pub(super) async fn refresh(
+        &mut self,
+        parser: &ScheduleParser,
+        context: &crate::telegram_engine::EngineContext<'_>,
+        updates: &[Value],
+    ) {
+        self.pages
+            .retain(|_, (time, _)| time.elapsed().as_secs() < 60);
+        let mut urls = HashSet::new();
+        let mut requests = tokio::task::JoinSet::new();
+        let targets = updates
+            .iter()
+            .filter_map(|u| u.pointer("/inline_query/query").and_then(Value::as_str))
+            .flat_map(|query| inline_targets(context, query))
+            .filter(|target| target.kind != "group" && !self.pages.contains_key(&target.url))
+            .filter(|target| {
+                target.url.starts_with("http://") || target.url.starts_with("https://")
+            })
+            .filter(|target| urls.insert(target.url.clone()))
+            .take(8);
+        for target in targets {
+            let parser = parser.clone();
+            let now = context.now;
+            requests.spawn(async move {
+                let (snapshot, _) = parser.parse_from_url(&target.url, now).await.ok()?;
+                let today = now.date().to_string();
+                snapshot
+                    .days
+                    .iter()
+                    .any(|d| d.date_iso >= today)
+                    .then_some((target.url, snapshot))
+            });
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(result) = requests.join_next().await {
+                if let Ok(Some((url, snapshot))) = result {
+                    self.pages
+                        .insert(url, (std::time::Instant::now(), snapshot));
+                }
+            }
+        })
+        .await;
+    }
+}
+
+fn room_from_groups(
+    context: &crate::telegram_engine::EngineContext<'_>,
+    name: &str,
+) -> Option<crate::ScheduleSnapshot> {
+    let room = crate::search::normalize(name);
+    let mut days = std::collections::BTreeMap::new();
+    for group in context.group_snapshots {
+        for day in &group.days {
+            for lesson in &day.lessons {
+                if crate::search::normalize(&lesson.classroom) != room {
+                    continue;
+                }
+                let entry = days
+                    .entry(&day.date_iso)
+                    .or_insert_with(|| crate::DaySchedule {
+                        date_iso: day.date_iso.clone(),
+                        date_label: day.date_label.clone(),
+                        lessons: Vec::new(),
+                        week_variant: day.week_variant,
+                        current_week_variant: day.current_week_variant,
+                    });
+                let mut lesson = lesson.clone();
+                lesson.teacher = format!("{} ({})", lesson.teacher, group.group_name);
+                entry.lessons.push(lesson);
+            }
+        }
+    }
+    (!days.is_empty()).then(|| crate::ScheduleSnapshot {
+        group_name: name.to_owned(),
+        fetched_at: context.now.to_string(),
+        days: days.into_values().collect(),
+    })
+}
+
+pub(super) fn inline_answer(
+    db: &Connection,
+    context: &crate::telegram_engine::EngineContext<'_>,
+    id: &str,
+    query: &str,
+    pages: &InlinePages,
+) -> Result<BotAction, Box<dyn std::error::Error>> {
+    let query = query.trim();
     let today = context.now.date().to_string();
     let mut results = Vec::new();
     let mut teacher_groups = None;
-    for target in targets.into_iter().take(8) {
-        let snapshot =
-            crate::search_preview::cached(db, &target, context.now, &mut teacher_groups)?;
-        let (text, description) = match snapshot {
-            Some(snapshot) if snapshot.days.iter().any(|day| day.date_iso >= today) => {
-                let preview = crate::format::format_search_snapshot(
-                    &target.title,
-                    &snapshot,
-                    context.now.date(),
-                    false,
-                );
-                let description = preview
-                    .lines()
-                    .skip(2)
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let mut parts = crate::notification::split_text(&preview, 4093).into_iter();
-                let mut text = parts.next().unwrap_or_default();
-                if parts.next().is_some() {
-                    text.push_str("...");
-                }
-                (text, description)
+    for target in inline_targets(context, query) {
+        let page = pages.pages.get(&target.url);
+        let cached = if page.is_none() {
+            let stored =
+                crate::search_preview::cached(db, &target, context.now, &mut teacher_groups)?;
+            if target.kind == "audience"
+                && !stored
+                    .as_ref()
+                    .is_some_and(|s| s.days.iter().any(|d| d.date_iso >= today))
+            {
+                room_from_groups(context, &target.title)
+            } else {
+                stored
             }
-            _ if target.url.starts_with("https://") || target.url.starts_with("http://") => (
-                format!("Расписание для {}\n{}", target.title, target.url),
-                "Ссылка на расписание МИСИС".to_owned(),
-            ),
-            _ => continue,
+        } else {
+            None
         };
-        if text.chars().count() > 4096 {
+        let snapshot = page.map(|(_, snapshot)| snapshot).or(cached.as_ref());
+        let mut preview = format!(
+            "Расписание для {}\n\nРасписание временно недоступно.",
+            target.title
+        );
+        if let Some(snapshot) = snapshot.filter(|s| s.days.iter().any(|day| day.date_iso >= today))
+        {
+            preview = crate::format::format_search_snapshot(
+                &target.title,
+                snapshot,
+                context.now.date(),
+                false,
+            );
+            if preview.ends_with("Пар нет.") {
+                let mut dates = snapshot
+                    .days
+                    .iter()
+                    .filter(|d| d.date_iso >= today)
+                    .map(|d| d.date_iso.as_str())
+                    .collect::<Vec<_>>();
+                dates.sort_unstable();
+                let first = crate::format::human_date(dates[0], 0);
+                let last = crate::format::human_date(dates[dates.len() - 1], 0);
+                if first == last {
+                    preview = format!("Расписание для {}\n\n{first} пар нет.", target.title);
+                } else {
+                    preview = format!(
+                        "Расписание для {}\n\nС {first} по {last} пар нет.",
+                        target.title
+                    );
+                }
+            }
+            if page.is_none() && target.kind != "group" {
+                preview.push_str("\n\nПо сохранённому расписанию.");
+            }
+        }
+        let description = preview
+            .lines()
+            .skip(2)
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let link = if target.url.starts_with("https://") || target.url.starts_with("http://") {
+            format!("\n\nСайт МИСИС\n{}", target.url)
+        } else {
+            String::new()
+        };
+        let Some(limit) = 4093usize.checked_sub(link.chars().count()) else {
+            continue;
+        };
+        if limit == 0 {
             continue;
         }
+        let mut parts = crate::notification::split_text(&preview, limit).into_iter();
+        let mut text = parts.next().unwrap_or_default();
+        if parts.next().is_some() {
+            text.push_str("...");
+        }
+        text.push_str(&link);
         let kind = match target.kind.as_str() {
             "group" => "Группа",
             "teacher" => "Преподаватель",

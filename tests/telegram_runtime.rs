@@ -15,22 +15,57 @@ async fn inline_search_returns_public_schedules_without_registering_the_sender()
     use serde_json::{json, Value};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server =
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0; 8192];
-            let size = stream.read(&mut buf).unwrap();
-            let request = String::from_utf8_lossy(&buf[..size]);
-            assert!(request.contains("\"inline_query\""));
-            let updates = ["иcп 25", "Иванов", "101", "", "несуществующая группа", "ИСП-25-3"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, query)| json!({
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0; 8192];
+        let size = stream.read(&mut buf).unwrap();
+        let request = String::from_utf8_lossy(&buf[..size]);
+        assert!(request.contains("\"inline_query\""));
+        let updates = [
+            "иcп 25",
+            "Иванов",
+            "101",
+            "",
+            "несуществующая группа",
+            "ИСП-25-3",
+            "Абилов",
+            "102",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, query)| {
+            json!({
                 "update_id": index + 1,
                 "inline_query": {"id":index.to_string(),"from":{"id":42},"query":query,"offset":""}
-            }))
-            .collect::<Vec<_>>();
-            let body = json!({"ok":true,"result":updates}).to_string();
+            })
+        })
+        .collect::<Vec<_>>();
+        let body = json!({"ok":true,"result":updates}).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+    let base = format!("http://{addr}");
+    let api = ApiTransport::new(&base, &base, "fake".into(), "".into(), "5.131").unwrap();
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", site.local_addr().unwrap());
+    let pages = std::thread::spawn(move || {
+        for stream in site.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let row = if request.starts_with("GET /raspprep/918 ") {
+                "<tr><td>2</td><td>Математика</td><td>ИСП-25-3</td><td>102</td></tr>"
+            } else {
+                assert!(request.starts_with("GET /raspAud/398 "));
+                ""
+            };
+            let body = format!("<div class='titleDate'>1 января 2099</div><div class='rasp'><table><tr><td>№</td></tr>{row}</table></div>");
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -38,9 +73,8 @@ async fn inline_search_returns_public_schedules_without_registering_the_sender()
                 body
             )
             .unwrap();
-        });
-    let base = format!("http://{addr}");
-    let api = ApiTransport::new(&base, &base, "fake".into(), "".into(), "5.131").unwrap();
+        }
+    });
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     database::initialize(&mut conn).unwrap();
     let groups = [1, 2, 3, 4, 5].map(|id| group_catalog::GroupInfo {
@@ -58,8 +92,26 @@ async fn inline_search_returns_public_schedules_without_registering_the_sender()
     misis_rasp_core::search::save_targets(
         &mut conn,
         "audience",
-        &[("101".into(), "https://college.example/room/101".into())],
+        &[
+            ("101".into(), "http://127.0.0.1:1/room/101".into()),
+            ("102".into(), format!("{origin}/raspAud/398")),
+        ],
         "now",
+    )
+    .unwrap();
+    misis_rasp_core::search::save_targets(
+        &mut conn,
+        "teacher",
+        &[("Абилов О.Ю.".into(), format!("{origin}/raspprep/918"))],
+        "now",
+    )
+    .unwrap();
+    let parser = misis_rasp_core::parser::ScheduleParser::new(
+        &origin,
+        "",
+        std::time::Duration::from_secs(2),
+        1,
+        std::time::Duration::ZERO,
     )
     .unwrap();
     let db = Mutex::new(conn);
@@ -67,10 +119,11 @@ async fn inline_search_returns_public_schedules_without_registering_the_sender()
     let mut poll = TelegramLongPoll::new(25);
     let mut engine = TelegramEngine::default();
     let result =
-        telegram_runtime::poll_once(&mut poll, &api, &mut engine, &db, &settings, None).await;
+        telegram_runtime::poll_once(&mut poll, &api, &mut engine, &db, &settings, Some(&parser))
+            .await;
     server.join().unwrap();
-    assert!(matches!(result, Ok(PollOutcome::Processed(6))));
-    assert_eq!(poll.next_offset(), Some(7));
+    assert!(matches!(result, Ok(PollOutcome::Processed(8))));
+    assert_eq!(poll.next_offset(), Some(9));
     let db = db.lock().await;
     assert!(database::get_user(&db, "telegram", 42).unwrap().is_none());
     let answer = |id| {
@@ -92,6 +145,20 @@ async fn inline_search_returns_public_schedules_without_registering_the_sender()
     assert_eq!(exact["results"].as_array().unwrap().len(), 1);
     assert_eq!(exact["results"][0]["title"], "Группа ИСП-25-3");
     assert_eq!(groups["results"][0]["type"], "article");
+    let message = |id| {
+        answer(id)["results"][0]["input_message_content"]["message_text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(message(1).ends_with("https://college.example/rasp/1"));
+    assert!(message(3).contains("Физика"));
+    assert!(message(7).contains("Математика"));
+    assert!(message(7).contains("ИСП-25-3"));
+    assert!(message(7).ends_with("/raspprep/918"));
+    assert!(message(8).contains("1 января 2099 года пар нет"));
+    assert!(message(8).ends_with("/raspAud/398"));
+    pages.join().unwrap();
     assert!(
         groups["results"][0]["input_message_content"]["message_text"]
             .as_str()
@@ -105,9 +172,7 @@ async fn inline_search_returns_public_schedules_without_registering_the_sender()
             .contains("https://college.example/rasp/2")
     );
     assert!(answer(2).to_string().contains("Физика"));
-    assert!(answer(3)
-        .to_string()
-        .contains("https://college.example/room/101"));
+    assert!(message(3).ends_with("http://127.0.0.1:1/room/101"));
     for id in [4, 5] {
         assert_eq!(answer(id)["results"], json!([]));
         assert!(answer(id)["button"]["start_parameter"].is_string());
