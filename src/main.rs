@@ -19,6 +19,8 @@ use misis_rasp_core::vk_poll::VkLongPoll;
 use misis_rasp_core::vk_runtime::{self, VkRuntime};
 use misis_rasp_core::web_server::{create_router, AppState};
 
+mod new_year;
+
 /// Паузы перезапуска приёмников повторяют Python: Telegram 15 с, VK 5 с.
 const TELEGRAM_RESTART: Duration = Duration::from_secs(15);
 const VK_RESTART: Duration = Duration::from_secs(5);
@@ -99,6 +101,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shutdown_rx.clone(),
             ));
         }
+    }
+
+    if settings_arc.new_year_2027_enabled {
+        tokio::spawn(new_year::run(settings_arc.clone(), shutdown_rx.clone()));
     }
 
     // 2. Фоновый планировщик синхронизации расписания

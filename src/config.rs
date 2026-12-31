@@ -7,6 +7,7 @@ pub struct Settings {
     pub university_schedule_url: String,
     pub database_path: PathBuf,
     pub app_timezone: String,
+    pub new_year_2027_enabled: bool,
     pub schedule_request_delay_seconds: f64,
     pub schedule_request_jitter_seconds: f64,
     pub telegram_bot_token: String,
@@ -77,6 +78,7 @@ impl Settings {
                 .into(),
             database_path: path(get("DATABASE_PATH", "bot.db")),
             app_timezone: get("APP_TIMEZONE", "Europe/Moscow"),
+            new_year_2027_enabled: boolean("NEW_YEAR_2027_ENABLED", false),
             schedule_request_delay_seconds: number("SCHEDULE_REQUEST_DELAY_SECONDS", "8")?,
             schedule_request_jitter_seconds: number("SCHEDULE_REQUEST_JITTER_SECONDS", "4")?,
             telegram_bot_token: trimmed("TELEGRAM_BOT_TOKEN", ""),
@@ -124,5 +126,6 @@ mod tests {
         assert_eq!(settings.web_session_ttl_seconds, 300);
         assert!(settings.web_cookie_secure);
         assert!(settings.miniapp_url.is_empty());
+        assert!(!settings.new_year_2027_enabled);
     }
 }
